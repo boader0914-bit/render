@@ -1,6 +1,8 @@
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { constants: FILE_CONSTANTS } = require("node:fs");
+const { gzipSync } = require("node:zlib");
 const { inspectManifest } = require("./daily_collection_quality.cjs");
 const { collectionFailure } = require("./lib/collection_failure.cjs");
 const { applyInventoryEvidence, productEvidence } = require("./inventory_estimation.cjs");
@@ -9,6 +11,9 @@ const { createProductCoverage, selectProductTargets } = require("./collector_pro
 const { createCollectionProgressReporter } = require("./collection_progress.cjs");
 const { DAY_USE_MODES, normalizeDayUseMode, dayUsePlan, withoutUncollectedDayUse } = require("./collector_day_use.cjs");
 const { normalizeTargetPlaceId, filterTargetPlaceRows, assertCompanyTargetPresent } = require('./collector_company_target.cjs');
+const { placeDetailScope, validatePlaceDetailInput, validateBookingResult,
+  PLACE_DETAIL_ARTIFACT, MAX_PLACE_DETAIL_BYTES, MAX_PLACE_DETAIL_FILE_BYTES,
+  MAX_PLACE_DETAIL_ENTRIES } = require("./lib/collection_place_detail_reuse.cjs");
 const COLLECTION_STARTED_AT = new Date().toISOString();
 let collectionPhase = "setup";
 const naverMainAttempts = [];
@@ -842,6 +847,92 @@ const DETAIL_JSON_INLINE_LIMIT = 28000;
 const XLSX_CELL_TEXT_LIMIT = 32000;
 const detailJsonFiles = [];
 const detailJsonFileWrites = new Map();
+const PLACE_DETAIL_REUSE_FILE = process.env.COLLECTOR_PLACE_DETAIL_REUSE_FILE || "";
+let placeDetailReuseInput = null;
+const placeDetailReused = new Map();
+const placeDetailFresh = new Map();
+let placeDetailFreshBytes = 0;
+let placeDetailArtifactFailure = null;
+let freshBookingChecked = 0;
+let freshBookingSucceeded = 0;
+
+function placeDetailError(code = "COLLECTOR_PLACE_DETAIL_REUSE_INVALID") {
+  return Object.assign(new Error(code), { code });
+}
+
+function currentPlaceDetailScope() {
+  return placeDetailScope({ keyword: RAW_KEYWORD, trigger: COLLECTOR_TRIGGER, workerKey: COLLECTOR_WORKER_KEY,
+    searchMode: SEARCH_MODE, targetPlaceId: TARGET_PLACE_ID,
+    checkIn: CHECK_IN, checkOut: CHECK_OUT, adults: ADULTS, bookingRangeDays: BOOKING_RANGE_DAYS,
+    productMode: PRODUCT_MODE, dayUseMode: DAY_USE_MODE, collectionMode: COLLECTION_MODE,
+    collectionPurpose: COLLECTION_PURPOSE, detailRankRanges: DETAIL_RANK_RANGE_LABEL });
+}
+
+async function loadPlaceDetailReuseInput() {
+  if (!PLACE_DETAIL_REUSE_FILE) return null;
+  if (placeDetailReuseInput) return placeDetailReuseInput;
+  let handle;
+  try {
+    const scope = SCHEDULED_COLLECTION && currentPlaceDetailScope();
+    if (!scope || !path.isAbsolute(PLACE_DETAIL_REUSE_FILE)) throw placeDetailError();
+    const file = path.resolve(PLACE_DETAIL_REUSE_FILE), before = await fs.lstat(file);
+    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1
+      || before.size > MAX_PLACE_DETAIL_BYTES || await fs.realpath(file) !== file) throw placeDetailError();
+    handle = await fs.open(file, FILE_CONSTANTS.O_RDONLY | (FILE_CONSTANTS.O_NOFOLLOW || 0));
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino
+      || opened.size !== before.size || opened.mtimeMs !== before.mtimeMs || opened.ctimeMs !== before.ctimeMs) throw placeDetailError();
+    const bytes = await handle.readFile(), after = await handle.stat(), current = await fs.lstat(file);
+    if (bytes.length !== before.size || bytes.length > MAX_PLACE_DETAIL_BYTES
+      || !current.isFile() || current.isSymbolicLink() || current.nlink !== 1
+      || [after, current].some(stat => stat.dev !== before.dev || stat.ino !== before.ino || stat.size !== before.size
+        || stat.mtimeMs !== before.mtimeMs || stat.ctimeMs !== before.ctimeMs)) throw placeDetailError();
+    const parsed = validatePlaceDetailInput(JSON.parse(bytes.toString("utf8")), scope);
+    if (!parsed || parsed.entries.some(entry => Date.parse(entry.observedAt) > Date.parse(COLLECTION_STARTED_AT))) throw placeDetailError();
+    placeDetailReuseInput = parsed;
+    return placeDetailReuseInput;
+  } catch { throw placeDetailError(); }
+  finally { await handle?.close(); }
+}
+
+function rememberFreshPlaceDetail(placeId, bookingResult, observedAt) {
+  if (!placeDetailReuseInput || placeDetailFresh.has(String(placeId))) return;
+  const serialized = JSON.stringify(bookingResult);
+  if (Buffer.byteLength(serialized, "utf8") > MAX_PLACE_DETAIL_BYTES) {
+    placeDetailArtifactFailure = placeDetailError("COLLECTOR_PLACE_DETAIL_ARTIFACT_LIMIT");
+    throw placeDetailArtifactFailure;
+  }
+  const snapshot = JSON.parse(serialized);
+  if (!validateBookingResult(snapshot, placeDetailReuseInput.scope)) return;
+  const entry = { placeId: String(placeId), observedAt, sourceRunId: path.basename(OUTPUT_DIR),
+    workerKey: COLLECTOR_WORKER_KEY, bookingResult: snapshot };
+  const bytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
+  // Do not discard qualified evidence and then claim a complete source export.
+  // The small reserved bound covers the root scope and array punctuation.
+  if (placeDetailFresh.size >= MAX_PLACE_DETAIL_ENTRIES
+    || placeDetailFreshBytes + bytes > MAX_PLACE_DETAIL_BYTES - 32768) {
+    placeDetailArtifactFailure = placeDetailError("COLLECTOR_PLACE_DETAIL_ARTIFACT_LIMIT");
+    throw placeDetailArtifactFailure;
+  }
+  placeDetailFresh.set(String(placeId), entry);
+  placeDetailFreshBytes += bytes;
+}
+
+async function writePlaceDetailArtifact(fileRoles) {
+  if (!placeDetailReuseInput) return null;
+  if (placeDetailArtifactFailure) throw placeDetailArtifactFailure;
+  const value = { scope: placeDetailReuseInput.scope, entries: [...placeDetailFresh.values()] };
+  if (!validatePlaceDetailInput(value, placeDetailReuseInput.scope)) throw placeDetailError();
+  const serialized = Buffer.from(JSON.stringify(value));
+  if (serialized.length > MAX_PLACE_DETAIL_BYTES) throw placeDetailError("COLLECTOR_PLACE_DETAIL_ARTIFACT_LIMIT");
+  const encoded = gzipSync(serialized);
+  if (encoded.length > MAX_PLACE_DETAIL_FILE_BYTES) throw placeDetailError("COLLECTOR_PLACE_DETAIL_ARTIFACT_LIMIT");
+  await fs.writeFile(path.join(OUTPUT_DIR, PLACE_DETAIL_ARTIFACT), encoded, { flag: "wx", mode: 0o600 });
+  fileRoles.naverPlaceDetails = PLACE_DETAIL_ARTIFACT;
+  return { version: 1, sha256: crypto.createHash("sha256").update(encoded).digest("hex"),
+    bytes: encoded.length, count: value.entries.length };
+}
+
 const REGIONAL_LIMIT = Number(process.env.REGIONAL_LIMIT || 10);
 const REGIONAL_SEARCH_CONCURRENCY = boundedInteger(process.env.REGIONAL_SEARCH_CONCURRENCY, 4, 1, 8);
 const NAVER_BOOKING_STOCK_LIMIT = boundedInteger(
@@ -2947,6 +3038,29 @@ async function collectNaverBookingAvailability(placeId, cache, options = {}) {
     throw error;
   }
 
+  // Only a current rank/advertisement/limit-qualified task with the complete
+  // requested date range reaches this branch. Keyword ranking and OTA requests
+  // remain fresh; a saved booking detail cannot clear a live provider block.
+  const reused = options.collectRange && placeDetailReuseInput?.entries.find(entry => entry.placeId === String(placeId));
+  if (reused) {
+    if (GUARDED_COLLECTION && naverRequestBlockedStatus) {
+      const error = new Error("NAVER_REQUEST_BLOCKED");
+      error.code = "NAVER_REQUEST_BLOCKED";
+      error.statusCode = naverRequestBlockedStatus;
+      throw error;
+    }
+    const original = JSON.parse(JSON.stringify(reused.bookingResult));
+    if (!validateBookingResult(original, placeDetailReuseInput.scope)) throw placeDetailError();
+    const result = applyCrawlerInventoryEvidence(original, placeId);
+    placeDetailReused.set(String(placeId), { placeId: String(placeId), observedAt: reused.observedAt,
+      sourceRunId: reused.sourceRunId, workerKey: reused.workerKey, businessId: original.bookingBusinessId,
+      coverage: JSON.parse(JSON.stringify(original.collectionProductCoverage)) });
+    cache.set(placeId, result);
+    return result;
+  }
+
+  freshBookingChecked += 1;
+
   let booking = await getNaverBookingBusiness(placeId);
   let pageBooking = null;
   if (!booking?.bookingBusinessId) {
@@ -3045,19 +3159,18 @@ async function collectNaverBookingAvailability(placeId, cache, options = {}) {
       .find(target => target.businessId === String(booking.bookingBusinessId)),
   };
   result = withoutUncollectedDayUse(result, dayUse);
+  const lookupNotes = [];
+  if (fallbackBooking?.bookingBusinessId) lookupNotes.push(`네이버예약 ID 실시간 조회 실패로 과거 확인 ID 재사용(${fallbackBooking.sourceRun || "기존 결과"})`);
+  if (pageBooking?.bookingBusinessId) lookupNotes.push(`네이버예약 ID를 플레이스 페이지 URL에서 추출(${pageBooking.sourceRoute || "place"})`);
+  if (options.collectRange && placeDetailReuseInput) {
+    const source = { ...result, inventoryMemo: [result.inventoryMemo, ...lookupNotes].filter(Boolean).join(" · ") };
+    // Completion of this full provider-detail observation, never the time a
+    // later keyword reads the saved result or projects its inventory.
+    rememberFreshPlaceDetail(placeId, source, new Date().toISOString());
+  }
   result = applyCrawlerInventoryEvidence(result, placeId);
-  if (fallbackBooking?.bookingBusinessId) {
-    result.inventoryMemo = [
-      result.inventoryMemo,
-      `네이버예약 ID 실시간 조회 실패로 과거 확인 ID 재사용(${fallbackBooking.sourceRun || "기존 결과"})`,
-    ].filter(Boolean).join(" · ");
-  }
-  if (pageBooking?.bookingBusinessId) {
-    result.inventoryMemo = [
-      result.inventoryMemo,
-      `네이버예약 ID를 플레이스 페이지 URL에서 추출(${pageBooking.sourceRoute || "place"})`,
-    ].filter(Boolean).join(" · ");
-  }
+  for (const note of lookupNotes) result.inventoryMemo = [result.inventoryMemo, note].filter(Boolean).join(" · ");
+  if (String(result.status || "").startsWith("성공")) freshBookingSucceeded += 1;
   cache.set(placeId, result);
   return result;
 }
@@ -4017,6 +4130,7 @@ async function main() {
   await fs.mkdir(OUTPUT_DIR, { recursive: true });
   // Validate transferred identifiers before starting any external request.
   if (process.env.HISTORY_BOOKING_BUSINESS_CONTEXT_FILE) await loadHistoricalNaverBookingBusinessMap();
+  if (PLACE_DETAIL_REUSE_FILE) await loadPlaceDetailReuseInput();
 
   console.log("Collecting Naver main...");
   collectionPhase = "naver_main";
@@ -4746,6 +4860,7 @@ async function main() {
     { name: "광고순위", rows: naver.ads, columns: adColumns },
   ]);
 
+  const placeDetailArtifact = await writePlaceDetailArtifact(fileRoles);
   const manifest = {
     outputDir: OUTPUT_DIR,
     collectedAt: new Date().toISOString(),
@@ -4793,6 +4908,7 @@ async function main() {
     bookingRangeCollectionText,
     fileRoles,
     files: Object.values(fileRoles),
+    ...(placeDetailArtifact ? { naverPlaceDetailArtifact: placeDetailArtifact } : {}),
     detailJsonFiles,
     counts: {
       naverOverall: naver.overall.length,
@@ -4837,6 +4953,8 @@ function addCollectionDiagnostics(manifest) {
     engineProvenance: { lineageCommit: "4e4e190", implementation: "gyeongnam_glamping_crawl.cjs", adapted: true },
     productCoverage: productCoverage.snapshot(),
   });
+  if (placeDetailReused.size) manifest.naverPlaceDetailReuse = { version: 1, reused: [...placeDetailReused.values()],
+    freshBookingChecked, freshBookingSucceeded };
   if (GUARDED_COLLECTION) {
     if (SCHEDULED_COLLECTION) manifest.scheduledCollection = true;
     if (WORKER_COLLECTION) manifest.workerCollection = true;
