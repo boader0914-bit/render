@@ -3,7 +3,7 @@
 // A continuation decision never changes quality, admits partial observations to
 // derived data, retries a request, or enables a paused scheduler.
 const path = require("node:path");
-const { inspectManifest, inspectProductCoverage } = require("../daily_collection_quality.cjs");
+const { inspectManifest, inspectProductCoverage, inspectPlaceDetailReuse } = require("../daily_collection_quality.cjs");
 
 const PARTIAL_POLICY = Object.freeze({
   policyVersion: "rotation-partial-v2"
@@ -80,12 +80,18 @@ function partialContinuationEvidence(value, quality, expected) {
         || !((Number(attempt.status) >= 200 && Number(attempt.status) < 300)
           || quality.reason === "naver_main_request_failed" && (Number(attempt.status) === 408 || Number(attempt.status) >= 500 && Number(attempt.status) <= 599)))) return decision;
     const inspected = inspectManifest(manifest, expected);
+    const detailReuse = inspectPlaceDetailReuse(manifest);
+    if (!detailReuse.valid) return decision;
     if (inspected.status !== quality.status || inspected.reason !== quality.reason
       || Object.entries(inspected.counts).some(([key, number]) => quality.counts?.[key] !== number)) return decision;
     const rawQualityCounts = manifest.collectionQuality?.counts;
     if (rawQualityCounts !== undefined && (!rawQualityCounts || typeof rawQualityCounts !== "object" || Array.isArray(rawQualityCounts)
       || Object.entries(inspected.counts).some(([key, number]) => rawQualityCounts[key] !== number))) return decision;
     const totals = inspected.counts, pacing = manifest.requestPacing, timeline = pacing?.requestTimeline;
+    // Reuse provenance has already been bound to the exact committed donor
+    // input by the server. Revalidate its shape here, and reconcile only fresh
+    // coverage with actual schedule HTTP counts; cached successes made no call.
+    const freshBookingSucceeded = detailReuse.present ? detailReuse.freshBookingSucceeded : totals.naverBookingStockSucceeded;
     if (!pacing || pacing.guardEnabled !== true || pacing.stopped !== false || pacing.blockedCode
       || pacing.blockedStatus || manifest.naverBookingBlockedStatus || manifest.naverScheduleBlockedStatus
       || pacing.inFlight !== 0 || pacing.queued !== 0 || !timeline || timeline.complete !== true
@@ -101,7 +107,7 @@ function partialContinuationEvidence(value, quality, expected) {
       || totals.naverOtaBlocked !== 0 || totals.naverScheduleBlocked !== 0
       || totals.naverOtaFailed > totals.naverOtaObservationChecked
       || totals.naverScheduleRequested !== totals.naverScheduleSucceeded + totals.naverScheduleFailed
-      || inspectProductCoverage(manifest.productCoverage, totals.naverBookingStockSucceeded > 0, { allowFailedDays: true }) !== null) return decision;
+      || inspectProductCoverage(manifest.productCoverage, freshBookingSucceeded > 0, { allowFailedDays: true }) !== null) return decision;
     const days = manifest.bookingRangeDays, start = Date.parse(manifest.checkIn + "T00:00:00Z");
     if (!Number.isSafeInteger(days) || days < 1 || days > 31 || !Number.isFinite(start)) return decision;
     const expectedDates = Array.from({ length: days }, (_, index) => new Date(start + index * 86400000).toISOString().slice(0, 10));

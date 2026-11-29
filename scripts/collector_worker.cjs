@@ -29,7 +29,7 @@ const STAGES = new Map([
   ["Checking Naver booking stock...", "inventory"], ["Writing outputs...", "save"]
 ]);
 const ID_PATTERN = /^[a-zA-Z0-9_-]{1,160}$/;
-const FAIL_CODES = new Set(["COLLECTOR_CANCELLED", "COLLECTOR_SHUTDOWN", "COLLECTOR_HEARTBEAT_FAILED", "COLLECTOR_CRAWL_FAILED", "COLLECTOR_ARTIFACT_INVALID", "COLLECTOR_UPLOAD_FAILED", "COLLECTOR_JOB_INVALID", "COLLECTOR_DISK_LOW"]);
+const FAIL_CODES = new Set(["COLLECTOR_CANCELLED", "COLLECTOR_SHUTDOWN", "COLLECTOR_HEARTBEAT_FAILED", "COLLECTOR_CRAWL_FAILED", "COLLECTOR_ARTIFACT_INVALID", "COLLECTOR_UPLOAD_FAILED", "COLLECTOR_JOB_INVALID", "COLLECTOR_DISK_LOW", "COLLECTOR_PLACE_DETAIL_INPUT_FAILED"]);
 const BROKER_FAILURE_CODES = new Set([
   "COLLECTOR_DUPLICATE_PATH", "COLLECTOR_FILE_SET_MISMATCH", "COLLECTOR_FILE_HASH_MISMATCH", "COLLECTOR_FILE_LENGTH_MISMATCH",
   "COLLECTOR_INVALID_MANIFEST", "COLLECTOR_INVALID_FILES", "COLLECTOR_INVALID_FILE_DESCRIPTOR", "COLLECTOR_INVALID_FILE_HASH",
@@ -37,7 +37,8 @@ const BROKER_FAILURE_CODES = new Set([
   "COLLECTOR_SCOPE_MISMATCH", "COLLECTOR_WORKER_RECEIPT_REQUIRED", "COLLECTOR_BLOCK_RECEIPT_REQUIRED",
   "COLLECTOR_FILE_TOO_LARGE", "COLLECTOR_RUN_TOO_LARGE", "COLLECTOR_MANIFEST_TOO_LARGE", "COLLECTOR_TOO_MANY_FILES",
   "COLLECTOR_UPLOAD_CONFLICT", "COLLECTOR_UPLOAD_IN_PROGRESS", "COLLECTOR_COMPLETION_CONFLICT", "COLLECTOR_OUTPUT_EXISTS",
-  "COLLECTOR_UNSAFE_FILE", "COLLECTOR_UNSAFE_STORAGE", "COLLECTOR_PUBLICATION_FAILED", "COLLECTOR_PERSISTENCE_FAILED"
+  "COLLECTOR_UNSAFE_FILE", "COLLECTOR_UNSAFE_STORAGE", "COLLECTOR_PUBLICATION_FAILED", "COLLECTOR_PERSISTENCE_FAILED",
+  "COLLECTION_PLACE_DETAIL_EVIDENCE_INVALID"
 ]);
 const FAILURE_PHASES = new Set(["file_upload", "final_validation"]);
 const SERVICE_CODES = new Set(["COLLECTOR_CONFIGURATION_INVALID", "COLLECTOR_WORKER_DISABLED", "COLLECTOR_CLAIM_AUTH_FAILED",
@@ -216,6 +217,13 @@ function validateJob(job, options = {}) {
     throw failure("COLLECTOR_JOB_INVALID");
   }
   const rows = job.context?.historicalBookingBusinesses ?? [];
+  if (job.context && Object.hasOwn(job.context, "placeDetailReuse")) {
+    const value = job.context.placeDetailReuse;
+    const limit = require("./lib/collection_place_detail_reuse.cjs").MAX_PLACE_DETAIL_BYTES;
+    if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== 2
+      || !/^[a-f0-9]{64}$/.test(value.sha256 || "") || !Number.isSafeInteger(value.bytes) || value.bytes <= 0 || value.bytes > limit
+      || !workerPlaceDetailScope(job)) throw failure("COLLECTOR_JOB_INVALID");
+  }
   if (!Array.isArray(rows) || rows.length > 20000) throw failure("COLLECTOR_JOB_INVALID");
   const seen = new Set();
   return rows.map((row) => {
@@ -226,23 +234,78 @@ function validateJob(job, options = {}) {
   });
 }
 
+function workerPlaceDetailScope(job) {
+  return require("./lib/collection_place_detail_reuse.cjs").placeDetailScopeForJob(job);
+}
+
+async function receivePlaceDetailInput(job, options, configDirectory) {
+  if (!job.context || !Object.hasOwn(job.context, "placeDetailReuse")) return null;
+  const descriptor = job.context.placeDetailReuse;
+  const controller = new AbortController(), abort = () => controller.abort();
+  const timeout = setTimeout(abort, Math.min(options.requestTimeoutMs, Math.max(1, Math.floor(job.leaseMs / 2))));
+  options.signal?.addEventListener("abort", abort, { once: true });
+  try {
+    if (options.signal?.aborted) abort();
+    const response = await options.fetchImpl(`${options.serverUrl}${options.apiBasePath || "/api/collector-worker"}/jobs/${job.id}/place-detail-reuse`, {
+      method: "POST", redirect: "error", signal: controller.signal,
+      headers: { Authorization: `Bearer ${options.token}`, Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ workerId: options.workerId, leaseToken: job.leaseToken }),
+    });
+    if (response.status !== 200 || !response.body) throw new Error();
+    const declared = response.headers?.get?.("content-length");
+    if (declared !== null && declared !== undefined && (!/^\d+$/.test(declared) || Number(declared) !== descriptor.bytes)) throw new Error();
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of response.body) {
+      const bytes = Buffer.from(chunk);
+      length += bytes.length;
+      if (length > descriptor.bytes) throw new Error();
+      chunks.push(bytes);
+    }
+    const bytes = Buffer.concat(chunks, length);
+    if (length !== descriptor.bytes || crypto.createHash("sha256").update(bytes).digest("hex") !== descriptor.sha256) throw new Error();
+    const { validatePlaceDetailInput } = require("./lib/collection_place_detail_reuse.cjs");
+    const scope = workerPlaceDetailScope(job);
+    if (!scope || !validatePlaceDetailInput(JSON.parse(bytes.toString("utf8")), scope)) throw new Error();
+    const file = path.join(configDirectory, "place-detail-reuse-input-v1.json");
+    await fsp.writeFile(file, bytes, { flag: "wx", mode: 0o600 });
+    return file;
+  } catch { throw failure("COLLECTOR_PLACE_DETAIL_INPUT_FAILED"); }
+  finally {
+    clearTimeout(timeout);
+    options.signal?.removeEventListener("abort", abort);
+  }
+}
+
 async function prepareJob(job, options) {
   const context = validateJob(job, options);
   await fsp.mkdir(options.workDir, { recursive: true, mode: 0o700 });
   const root = await fsp.realpath(options.workDir);
   const storage = await fsp.statfs(root);
-  if (Number(storage.bavail) * Number(storage.bsize) < options.minFreeBytes + options.maxTotalBytes) throw failure("COLLECTOR_DISK_LOW");
+  const detailInputBytes = job.context?.placeDetailReuse?.bytes || 0;
+  if (Number(storage.bavail) * Number(storage.bsize) < options.minFreeBytes + options.maxTotalBytes + detailInputBytes) throw failure("COLLECTOR_DISK_LOW");
   const directory = await fsp.mkdtemp(path.join(root, "job-"));
   const locations = Object.fromEntries(["data", "outputs", "config", "tmp"].map((name) => [name, path.join(directory, name)]));
-  await Promise.all(Object.values(locations).map((dir) => fsp.mkdir(dir, { mode: 0o700 })));
-  const contextFile = path.join(locations.config, "historical-booking-businesses.json");
-  await fsp.writeFile(contextFile, JSON.stringify(context), { mode: 0o600, flag: "wx" });
-  const env = {};
-  for (const [key, value] of Object.entries(options.runtimeEnv)) if (RUNTIME_ENV_KEYS.has(key.toUpperCase()) && typeof value === "string") env[key] = value;
-  Object.assign(env, job.env, { DATA_DIR: locations.data, OUTPUTS_DIR: locations.outputs, CONFIG_DIR: locations.config,
-    TMPDIR: locations.tmp, TMP: locations.tmp, TEMP: locations.tmp,
-    HISTORY_BOOKING_BUSINESS_CONTEXT_FILE: contextFile, COLLECTOR_WORKER_RUNTIME: "1" });
-  return { directory, root, ...locations, env };
+  let createdDirectory;
+  try {
+    createdDirectory = await fsp.lstat(directory);
+    await Promise.all(Object.values(locations).map((dir) => fsp.mkdir(dir, { mode: 0o700 })));
+    const contextFile = path.join(locations.config, "historical-booking-businesses.json");
+    await fsp.writeFile(contextFile, JSON.stringify(context), { mode: 0o600, flag: "wx" });
+    const env = {};
+    for (const [key, value] of Object.entries(options.runtimeEnv)) if (RUNTIME_ENV_KEYS.has(key.toUpperCase()) && typeof value === "string") env[key] = value;
+    Object.assign(env, job.env, { DATA_DIR: locations.data, OUTPUTS_DIR: locations.outputs, CONFIG_DIR: locations.config,
+      TMPDIR: locations.tmp, TMP: locations.tmp, TEMP: locations.tmp,
+      HISTORY_BOOKING_BUSINESS_CONTEXT_FILE: contextFile, COLLECTOR_WORKER_RUNTIME: "1" });
+    const detailFile = await receivePlaceDetailInput(job, options, locations.config);
+    if (detailFile) env.COLLECTOR_PLACE_DETAIL_REUSE_FILE = detailFile;
+    return { directory, root, ...locations, env };
+  } catch (error) {
+    // No child has started and no result exists yet. Only this mkdtemp-created
+    // directory is ours to remove; retained runs from other jobs stay untouched.
+    await removeOwnedJob({ directory, root, createdDirectory }).catch(() => {});
+    throw error;
+  }
 }
 
 function stageReader(update, providerBlocked = () => {}, onCollectionProgress = () => {}) {
@@ -290,9 +353,11 @@ async function artifactsFor(prepared, options) {
       if (stat.isDirectory()) { await walk(absolute, depth + 1); continue; }
       if (!stat.isFile() || stat.nlink !== 1 || stat.size > options.maxFileBytes || files.length >= options.maxFiles) throw failure("COLLECTOR_ARTIFACT_INVALID");
       const relative = path.relative(root, absolute).split(path.sep).join("/");
-      if (!relative || relative.length > 240 || relative !== relative.normalize("NFC") || !/\.(json|csv|xlsx|md)$/i.test(relative)
+      if (!relative || relative.length > 240 || relative !== relative.normalize("NFC") || (!/\.(json|csv|xlsx|md)$/i.test(relative) && relative !== "naver_place_details_v1.json.gz")
         || relative.split("/").some((part) => !part || part.startsWith(".") || /[ .]$/.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))
         || /[\\\x00-\x1f\x7f<>:"|?*%]/.test(relative)) throw failure("COLLECTOR_ARTIFACT_INVALID");
+      if (relative === "naver_place_details_v1.json.gz"
+        && stat.size > require("./lib/collection_place_detail_reuse.cjs").MAX_PLACE_DETAIL_FILE_BYTES) throw failure("COLLECTOR_ARTIFACT_INVALID");
       const digest = await digestFile(absolute);
       if (digest.size !== stat.size) throw failure("COLLECTOR_ARTIFACT_INVALID");
       total += digest.size;
@@ -306,8 +371,10 @@ async function artifactsFor(prepared, options) {
 }
 
 async function removeOwnedJob(prepared) {
-  const actual = await fsp.realpath(prepared.directory);
-  if (path.dirname(actual) !== prepared.root || !path.basename(actual).startsWith("job-")) throw failure("COLLECTOR_ARTIFACT_INVALID");
+  const stat = await fsp.lstat(prepared.directory), actual = await fsp.realpath(prepared.directory);
+  if (stat.isSymbolicLink() || !stat.isDirectory() || actual !== prepared.directory || path.dirname(actual) !== prepared.root
+    || !path.basename(actual).startsWith("job-")
+    || prepared.createdDirectory && (stat.ino !== prepared.createdDirectory.ino || stat.dev !== prepared.createdDirectory.dev)) throw failure("COLLECTOR_ARTIFACT_INVALID");
   await fsp.rm(actual, { recursive: true, force: true });
 }
 
@@ -615,7 +682,7 @@ async function runWorker(options = workerOptions()) {
     // The same nonce can outlive an outage with no issued lease. Confirm the
     // returned job by heartbeat before spawning, using this request's start.
     const claimStartedAt = performance.now();
-    try { reply = await request(options, "/claim", { body: { workerId: options.workerId, protocolVersion: PROTOCOL_VERSION,
+    try { reply = await request(options, "/claim", { body: { workerId: options.workerId, protocolVersion: PROTOCOL_VERSION, placeDetailReuseVersion: 1,
       claimRequestId, ...(options.workerKey ? { workerKey: options.workerKey } : {}) }, signal: options.signal }); }
     catch (error) {
       if (options.signal?.aborted) break;

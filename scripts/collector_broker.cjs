@@ -62,9 +62,11 @@ function relativeFile(value) {
   const parts = value.split("/");
   if (parts.some(part => !part || part === "." || part === ".." || part.startsWith(".") || /[ .]$/.test(part)
     || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) throw problem("COLLECTOR_INVALID_PATH", 400);
-  if (!/\.(json|csv|xlsx|md)$/i.test(value)) throw problem("COLLECTOR_INVALID_FILE_TYPE", 400);
+  if (!/\.(json|csv|xlsx|md)$/i.test(value) && value !== "naver_place_details_v1.json.gz") throw problem("COLLECTOR_INVALID_FILE_TYPE", 400);
   return value;
 }
+const fileSizeLimit = filename => filename === "naver_place_details_v1.json.gz"
+  ? require("./lib/collection_place_detail_reuse.cjs").MAX_PLACE_DETAIL_FILE_BYTES : MAX_FILE_BYTES;
 function runIdentifier(value) {
   if (typeof value !== "string" || value.length > 180 || !/^[a-z0-9][a-z0-9_-]*_glamping_\d{8}(?:_\d{6})?$/i.test(value)) {
     throw problem("COLLECTOR_INVALID_RUN_ID", 400);
@@ -151,11 +153,11 @@ function cleanPayload(input = {}) {
   return output;
 }
 function cleanContext(input = {}) {
-  if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => key !== "historicalBookingBusinesses")) {
+  if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(key => !["historicalBookingBusinesses", "placeDetailReuse"].includes(key))) {
     throw problem("COLLECTOR_INVALID_CONTEXT", 400);
   }
-  if (Buffer.byteLength(JSON.stringify(input)) > MAX_JSON_BYTES) throw problem("COLLECTOR_CONTEXT_TOO_LARGE", 413);
   const rows = input.historicalBookingBusinesses || [];
+  if (Buffer.byteLength(JSON.stringify({ historicalBookingBusinesses: rows })) > MAX_JSON_BYTES) throw problem("COLLECTOR_CONTEXT_TOO_LARGE", 413);
   if (!Array.isArray(rows)) throw problem("COLLECTOR_INVALID_CONTEXT", 400);
   const seen = new Set();
   const values = rows.map(row => {
@@ -165,7 +167,17 @@ function cleanContext(input = {}) {
     seen.add(String(row.placeId));
     return { placeId: String(row.placeId), businessId: String(row.businessId) };
   });
-  return { historicalBookingBusinesses: values };
+  return { historicalBookingBusinesses: values,
+    ...(Object.hasOwn(input, "placeDetailReuse") ? { placeDetailReuse: input.placeDetailReuse } : {}) };
+}
+function placeDetailScopeForJob(job) {
+  return require("./lib/collection_place_detail_reuse.cjs").placeDetailScopeForJob({ ...job,
+    workerKey: job.workerKey || job.payload?.workerKey, trigger: job.trigger || job.payload?.trigger });
+}
+function placeDetailDescriptor(value) {
+  const limit = require("./lib/collection_place_detail_reuse.cjs").MAX_PLACE_DETAIL_BYTES;
+  return Boolean(value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 2
+    && /^[a-f0-9]{64}$/.test(value.sha256 || "") && Number.isSafeInteger(value.bytes) && value.bytes > 0 && value.bytes <= limit);
 }
 function descriptors(value) {
   if (!Array.isArray(value) || !value.length || value.length > MAX_FILES) throw problem("COLLECTOR_INVALID_FILES", 400);
@@ -176,7 +188,7 @@ function descriptors(value) {
     const key = filename.toLowerCase();
     if (seen.has(key)) throw problem("COLLECTOR_DUPLICATE_PATH", 400);
     seen.add(key);
-    if (!Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > MAX_FILE_BYTES || !/^[a-f0-9]{64}$/.test(entry.sha256 || "")) {
+    if (!Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > fileSizeLimit(filename) || !/^[a-f0-9]{64}$/.test(entry.sha256 || "")) {
       throw problem("COLLECTOR_INVALID_FILE_DESCRIPTOR", 400);
     }
     total += entry.size;
@@ -275,6 +287,7 @@ function createCollectorBroker(options = {}) {
   const stagingDir = path.join(brokerDir, "staging");
   const receiptsDir = path.join(brokerDir, "receipts");
   const claimsDir = path.join(brokerDir, "claims");
+  const placeDetailInputDir = path.join(brokerDir, "place-detail-inputs");
   const stateFile = path.join(brokerDir, "jobs.json");
   const token = typeof options.token === "string" ? options.token : "";
   const configured = token.length >= 32 && token.length <= 512 && !/\s/.test(token);
@@ -363,7 +376,34 @@ function createCollectorBroker(options = {}) {
     // A later cancellation/lease error must not obscure an observed provider block.
     if (state.halted?.code !== "COLLECTOR_PROVIDER_BLOCKED") state.halted = { code, at: iso() };
   }
-  function releasePrivateInput(job) { delete job.env; delete job.context; delete job.payload; }
+  async function releasePrivateInput(job) {
+    if (job.placeDetailReuseVersion === 1) {
+      // This is broker-owned transient input, never an output/source artifact.
+      // All callers already hold locked(), so a lease read cannot race cleanup.
+      const file = path.join(placeDetailInputDir, `${job.id}.json`);
+      try { await regularFile(file); await fsp.unlink(file); } catch { /* Retain unsafe/inaccessible evidence for review. */ }
+      // Explicit recovery needs only the authorized source/coverage proof, not
+      // the potentially 24 MiB booking payload. Successful/cancelled jobs need neither.
+      if (!["failed", "interrupted"].includes(job.status)) delete job.placeDetailReuseProof;
+    }
+    delete job.env; delete job.context; delete job.payload;
+  }
+  function assertPlaceDetailOutput(manifest, job, runId, quality, files) {
+    // Genuine provider restriction receipts remain blocked, even when the
+    // provider stopped before the optional export could be written.
+    if (quality.status === "blocked") return;
+    const proof = job.placeDetailReuseProof || null;
+    require("./lib/collection_place_detail_sources.cjs").assertConsumedPlaceDetails(manifest, proof, runId);
+    if (job.placeDetailReuseVersion !== 1 || !["complete", "partial"].includes(quality.status)) return;
+    const { PLACE_DETAIL_ARTIFACT, MAX_PLACE_DETAIL_FILE_BYTES } = require("./lib/collection_place_detail_reuse.cjs");
+    const artifact = manifest.naverPlaceDetailArtifact, file = files.find(item => item.path === PLACE_DETAIL_ARTIFACT);
+    if (!proof || artifact?.version !== 1 || !Number.isSafeInteger(artifact.count) || artifact.count < 0 || artifact.count > 20
+      || !Number.isSafeInteger(artifact.bytes) || artifact.bytes < 1 || artifact.bytes > MAX_PLACE_DETAIL_FILE_BYTES
+      || !/^[a-f0-9]{64}$/.test(artifact.sha256 || "") || !file || file.size !== artifact.bytes || file.sha256 !== artifact.sha256
+      || manifest.fileRoles?.naverPlaceDetails !== PLACE_DETAIL_ARTIFACT || !manifest.files?.includes(PLACE_DETAIL_ARTIFACT)) {
+      throw problem("COLLECTION_PLACE_DETAIL_EVIDENCE_INVALID", 503);
+    }
+  }
   async function persist() {
     try {
       const finished = state.jobs.filter(job => TERMINAL.has(job.status) && !ownsLease(job));
@@ -392,7 +432,7 @@ function createCollectorBroker(options = {}) {
       job.status = "cancelled";
       job.errorCode = "COLLECTOR_QUEUE_DEADLINE";
       job.finishedAt = job.updatedAt = iso();
-      releasePrivateInput(job);
+      await releasePrivateInput(job);
     }
     if (expiredQueue.length) await persist();
     const expired = state.jobs.filter(job => ownsLease(job) && timestamp() >= job.leaseExpiresAt);
@@ -400,12 +440,76 @@ function createCollectorBroker(options = {}) {
     for (const job of expired) {
       if (job.status !== "cancelled") { job.status = "interrupted"; job.errorCode = "COLLECTOR_LEASE_EXPIRED"; }
       job.leaseReleasedAt = job.finishedAt = job.updatedAt = iso();
-      releasePrivateInput(job);
+      await releasePrivateInput(job);
     }
     setHalt("COLLECTOR_LEASE_EXPIRED");
     await persist();
   }
   async function ensureReady() { if (!ready) await initialize(); }
+  async function stagePlaceDetailInput(job) {
+    if (!Object.hasOwn(job.context, "placeDetailReuse")) return;
+    const file = path.join(placeDetailInputDir, `${job.id}.json`);
+    let created = false;
+    try {
+      const { validatePlaceDetailInput, MAX_PLACE_DETAIL_BYTES } = require("./lib/collection_place_detail_reuse.cjs");
+      const scope = placeDetailScopeForJob(job);
+      const input = scope && validatePlaceDetailInput(job.context.placeDetailReuse, scope);
+      if (!input) throw problem("COLLECTOR_INVALID_CONTEXT", 400);
+      const proof = { scope: input.scope, entries: input.entries.map(entry => ({
+        placeId: entry.placeId, observedAt: entry.observedAt, sourceRunId: entry.sourceRunId, workerKey: entry.workerKey,
+        bookingResult: { bookingBusinessId: entry.bookingResult.bookingBusinessId,
+          collectionProductCoverage: entry.bookingResult.collectionProductCoverage }
+      })) };
+      if (Buffer.byteLength(JSON.stringify(proof)) > 256 * 1024) throw problem("COLLECTOR_CONTEXT_TOO_LARGE", 413);
+      const bytes = Buffer.from(JSON.stringify(input));
+      if (bytes.length > MAX_PLACE_DETAIL_BYTES) throw problem("COLLECTOR_CONTEXT_TOO_LARGE", 413);
+      const storage = await fsp.statfs(brokerDir);
+      if (Number(storage.bavail) * Number(storage.bsize) < 200 * 1024 * 1024 + bytes.length) throw problem("COLLECTOR_DISK_LOW", 503);
+      await checkedDirectory(brokerDir);
+      await fsp.mkdir(placeDetailInputDir, { mode: 0o700 }).catch(error => { if (error.code !== "EEXIST") throw error; });
+      await checkedDirectory(placeDetailInputDir);
+      const handle = await fsp.open(file, "wx", 0o600);
+      created = true;
+      try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
+      job.context.placeDetailReuse = { sha256: digest(bytes), bytes: bytes.length };
+      job.placeDetailReuseVersion = 1;
+      job.placeDetailReuseProof = clone(proof);
+      // Only the descriptor reaches the ledger and claim. Large detail payloads
+      // are served separately under this job's live lease, never as a path/URL.
+      if (Buffer.byteLength(JSON.stringify(job.context)) > MAX_JSON_BYTES) throw problem("COLLECTOR_CONTEXT_TOO_LARGE", 413);
+    } catch (error) {
+      if (created) { try { await regularFile(file); await fsp.unlink(file); } catch { /* Preserve unexpected/unsafe evidence. */ } }
+      if (["COLLECTOR_INVALID_CONTEXT", "COLLECTOR_CONTEXT_TOO_LARGE", "COLLECTOR_DISK_LOW"].includes(error.code)) throw error;
+      throw problem("COLLECTOR_PLACE_DETAIL_INPUT_FAILED", 503);
+    }
+  }
+  async function readPlaceDetailInput(id, body) {
+    return locked(async () => {
+      await expireLeases();
+      const job = await jobById(id);
+      checkLease(job, body.workerId, body.leaseToken);
+      if (job.status !== "leased" || !job.claimRequestId || job.claimWorkerId !== body.workerId
+        || !placeDetailDescriptor(job.context?.placeDetailReuse)) throw problem("COLLECTOR_PLACE_DETAIL_INPUT_UNAVAILABLE", 409);
+      const descriptor = job.context.placeDetailReuse;
+      const file = path.join(placeDetailInputDir, `${job.id}.json`);
+      let handle;
+      try {
+        await regularFile(file);
+        handle = await fsp.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+        const before = await handle.stat({ bigint: true });
+        if (!before.isFile() || before.nlink !== 1n || before.size !== BigInt(descriptor.bytes)) throw new Error();
+        const bytes = await handle.readFile();
+        const after = await handle.stat({ bigint: true });
+        if (["ino", "dev", "size", "mtimeNs", "ctimeNs"].some(key => before[key] !== after[key])
+          || bytes.length !== descriptor.bytes || digest(bytes) !== descriptor.sha256) throw new Error();
+        const { validatePlaceDetailInput } = require("./lib/collection_place_detail_reuse.cjs");
+        const scope = placeDetailScopeForJob(job);
+        if (!scope || !validatePlaceDetailInput(JSON.parse(bytes.toString("utf8")), scope) || timestamp() >= job.leaseExpiresAt) throw new Error();
+        return bytes;
+      } catch { throw problem("COLLECTOR_PLACE_DETAIL_INPUT_FAILED", 503); }
+      finally { await handle?.close().catch(() => {}); }
+    });
+  }
   async function notifyProvider(event) {
     if (!event || !options.onProviderBlocked) return;
     // Callbacks may halt another broker or inspect this one; never call under locked().
@@ -441,13 +545,14 @@ function createCollectorBroker(options = {}) {
               await validateFiles(job.outputDir, job.completion.publishedFiles);
               job.manifest = JSON.parse(await fsp.readFile(path.join(job.outputDir, "manifest.json"), "utf8"));
               job.collectionQuality = inspectManifest(job.manifest);
+              assertPlaceDetailOutput(job.manifest, job, job.runId, job.collectionQuality, job.completion.publishedFiles);
               job.status = "completed";
               recovered = true;
             } catch { /* The original remains for explicit operator review. */ }
           }
           if (!recovered && job.status !== "cancelled") { job.status = "interrupted"; job.errorCode = "COLLECTOR_RESTART_INTERRUPTED"; }
           job.finishedAt = job.updatedAt = job.leaseReleasedAt = iso();
-          releasePrivateInput(job);
+          await releasePrivateInput(job);
         }
         if (openJobs.length) setHalt("COLLECTOR_RESTART_INTERRUPTED");
       }
@@ -499,6 +604,7 @@ function createCollectorBroker(options = {}) {
         job.env.SCHEDULED_COLLECTION = trigger === "scheduled" ? "1" : "0";
         job.payload.scheduledCollection = trigger === "scheduled";
       }
+      await stagePlaceDetailInput(job);
       state.jobs.push(job);
       await persist();
       return publicJob(job);
@@ -527,7 +633,7 @@ function createCollectorBroker(options = {}) {
           job.status = "cancelled";
           job.errorCode = state.halted.code;
           job.finishedAt = job.updatedAt = iso();
-          releasePrivateInput(job);
+          await releasePrivateInput(job);
           // Keep a running lease until its worker acknowledges stopping or it expires.
         }
       }
@@ -572,7 +678,7 @@ function createCollectorBroker(options = {}) {
         job.status = "cancelled";
         job.errorCode = "COLLECTOR_CANCELLED";
         job.finishedAt = job.updatedAt = iso();
-        releasePrivateInput(job);
+        await releasePrivateInput(job);
         await persist();
       }
       return publicJob(job);
@@ -584,7 +690,7 @@ function createCollectorBroker(options = {}) {
       const job=await jobById(id);
       if(job.status==="queued") {
         job.status="cancelled";job.errorCode=errorCode(code,"COLLECTOR_SCHEDULE_PAUSED");
-        job.finishedAt=job.updatedAt=iso();releasePrivateInput(job);await persist();
+        job.finishedAt=job.updatedAt=iso();await releasePrivateInput(job);await persist();
       }
       return publicJob(job);
     });
@@ -675,6 +781,7 @@ function createCollectorBroker(options = {}) {
       if (body.workerKey !== undefined && body.workerKey !== workerKey) throw problem("COLLECTOR_WRONG_WORKER", 403);
       if (body.protocolVersion !== 1) throw problem("COLLECTOR_PROTOCOL_MISMATCH", 400);
       const nonce = claimNonce(body.claimRequestId);
+      const placeDetailCapable = body.placeDetailReuseVersion === 1 && nonce !== null;
       // Retirement stops new leases only. Existing lease heartbeats, uploads,
       // completion and explicit retained-result recovery remain usable.
       if (typeof options.canClaim === "function" && !(await options.canClaim())) return { job: null, retired: true };
@@ -690,7 +797,8 @@ function createCollectorBroker(options = {}) {
             || job.claimWorkerId !== body.workerId || job.claimRequestId !== nonce
             || timestamp() >= job.leaseExpiresAt || Object.keys(job.uploads || {}).length
             || [...uploading.values()].some(entry => entry.id === job.id)
-            || receipt && (receipt.workerId !== body.workerId || receipt.jobId !== job.id)) return { job: null };
+            || receipt && (receipt.workerId !== body.workerId || receipt.jobId !== job.id)
+            || job.context?.placeDetailReuse && !placeDetailCapable) return { job: null };
           const replayToken = claimLease(job, nonce);
           if (!sameSecret(digest(replayToken), job.leaseHash)) return { job: null };
           return { job: leasedJob(job, replayToken) };
@@ -700,7 +808,7 @@ function createCollectorBroker(options = {}) {
         if (timestamp() - lastSeenPersistedAt >= 60_000) await persist();
         return { job: null };
       }
-      const job = state.jobs.find(entry => entry.status === "queued");
+      const job = state.jobs.find(entry => entry.status === "queued" && (!entry.context?.placeDetailReuse || placeDetailCapable));
       if (!job) {
         if (timestamp() - lastSeenPersistedAt >= 60_000) await persist();
         return { job: null };
@@ -758,7 +866,7 @@ function createCollectorBroker(options = {}) {
     const lengthHeader = req.headers["content-length"];
     const size = Number(lengthHeader);
     const sha256 = req.headers["x-content-sha256"];
-    if (typeof lengthHeader !== "string" || !/^\d+$/.test(lengthHeader) || !Number.isSafeInteger(size) || size < 0 || size > MAX_FILE_BYTES) throw problem("COLLECTOR_FILE_TOO_LARGE", 413);
+    if (typeof lengthHeader !== "string" || !/^\d+$/.test(lengthHeader) || !Number.isSafeInteger(size) || size < 0 || size > fileSizeLimit(name)) throw problem("COLLECTOR_FILE_TOO_LARGE", 413);
     if (typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256)) throw problem("COLLECTOR_INVALID_FILE_HASH", 400);
     const reservation = `${id}/${name.toLowerCase()}`;
     let target;
@@ -800,7 +908,7 @@ function createCollectorBroker(options = {}) {
       try {
         for await (const chunk of req) {
           bytes += chunk.length;
-          if (bytes > size || bytes > MAX_FILE_BYTES) throw problem("COLLECTOR_FILE_LENGTH_MISMATCH", 400);
+          if (bytes > size || bytes > fileSizeLimit(name)) throw problem("COLLECTOR_FILE_LENGTH_MISMATCH", 400);
           hash.update(chunk);
           await handle.writeFile(chunk);
         }
@@ -869,6 +977,7 @@ function createCollectorBroker(options = {}) {
       }
       const quality = inspectManifest(manifest);
       if (job.providerBlockedAt && quality.status !== "blocked") throw problem("COLLECTOR_BLOCK_RECEIPT_REQUIRED", 400);
+      assertPlaceDetailOutput(manifest, job, runId, quality, files);
       await atomicJson(manifestPath, manifest);
       const publishedFiles = files.map(file => ({ ...file }));
       const manifestEntry = publishedFiles.find(file => file.path === "manifest.json");
@@ -892,7 +1001,7 @@ function createCollectorBroker(options = {}) {
         job.manifest = manifest;
         job.collectionQuality = quality;
         job.finishedAt = job.updatedAt = job.leaseReleasedAt = iso();
-        releasePrivateInput(job);
+        await releasePrivateInput(job);
         if (quality.status === "blocked" || manifest.collectionFailed === true) {
           setHalt(quality.status === "blocked" ? "COLLECTOR_PROVIDER_BLOCKED" : "COLLECTOR_CRAWL_FAILED");
           if (quality.status === "blocked" && !job.providerNotifiedAt) {
@@ -928,7 +1037,7 @@ function createCollectorBroker(options = {}) {
       if (["file_upload", "final_validation"].includes(body.failurePhase)) job.failurePhase = body.failurePhase;
       if (require("./collector_worker.cjs").BROKER_FAILURE_CODES?.has(body.brokerErrorCode)) job.brokerErrorCode = body.brokerErrorCode;
       job.finishedAt = job.updatedAt = job.leaseReleasedAt = iso();
-      releasePrivateInput(job);
+      await releasePrivateInput(job);
       // An explicit failed execution is never permission to start the next one.
       // This also protects failures before a complete artifact receipt exists.
       setHalt(job.errorCode);
@@ -959,6 +1068,16 @@ function createCollectorBroker(options = {}) {
         return true;
       }
       await ensureReady();
+      const placeDetailMatch = /^\/jobs\/(collector_[a-f0-9-]{36})\/place-detail-reuse$/.exec(url.pathname.slice(apiBasePath.length));
+      if (placeDetailMatch) {
+        if (req.method !== "POST") throw problem("COLLECTOR_METHOD_NOT_ALLOWED", 405);
+        if (url.search) throw problem("COLLECTOR_INVALID_ROUTE", 400);
+        const bytes = await readPlaceDetailInput(placeDetailMatch[1], await readJsonRequest(req));
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": bytes.length,
+          "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+        res.end(bytes);
+        return true;
+      }
       let result;
       if (req.method === "POST" && url.pathname === `${apiBasePath}/claim`) result = await claim(await readJsonRequest(req));
       else {
@@ -1026,6 +1145,7 @@ function createCollectorBroker(options = {}) {
       scopeCheck(normalized, scopeJob, runId, files);
       const quality = inspectManifest(normalized, expected);
       if (quality.status !== "complete") throw problem("COLLECTOR_RECOVERY_QUALITY_HOLD");
+      assertPlaceDetailOutput(normalized, job, runId, quality, files);
       const outputDir = path.join(outputsDir, runId);
       await checkedDirectory(outputsDir);
       if ((await fsp.readdir(outputsDir)).some(name=>name.toLowerCase()===runId.toLowerCase() && name!==runId)) throw problem("COLLECTOR_OUTPUT_EXISTS");

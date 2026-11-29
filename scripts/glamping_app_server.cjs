@@ -20,6 +20,8 @@ const { createPublicPages } = require("./public_site_pages.cjs");
 const { buildPolicyDocument } = require("./public_policy_content.cjs");
 const { applyInventoryEvidence, buildCapacityReview, buildStoredCapacityReview } = require("./inventory_estimation.cjs");
 const { collectionCapacityCoverageForBusiness } = require("./lib/collection_capacity_coverage.cjs");
+const { PLACE_DETAIL_ARTIFACT, placeDetailScope } = require("./lib/collection_place_detail_reuse.cjs");
+const { assertConsumedPlaceDetails, manifestPlaceDetailOrigins, readCommittedPlaceDetails } = require("./lib/collection_place_detail_sources.cjs");
 const { sanitizeProductStockCorrections } = require("./lib/inventory_manual_corrections.cjs");
 const { observedProductCapacityEvidence, productCapacityBaselineAt, compactProductCapacityEvidence, mergeProductCapacityBaselines } = require("./lib/product_capacity_baseline.cjs");
 const { createProductCapacityStore, productCapacityCorrectionSignature } = require("./lib/product_capacity_store.cjs");
@@ -10978,8 +10980,11 @@ function compactCompanyProductSnapshot(item = {}, run = {}, collectedAt = "") {
     snapshotNumber(revenue.dayUse?.adjustedRevenue) ?? snapshotNumber(revenue.dayUse?.revenue) ?? 0
   );
   const dates = daily.map((row) => row.date).filter(Boolean).sort();
+  const detailOrigin = item.naverBookingDetailOrigin;
+  const detailObservedAt = detailOrigin?.observedAt || collectedAt || "";
   return {
     schemaVersion: 1,
+    ...(detailOrigin ? { detailSourceRunId: detailOrigin.sourceRunId, detailSourceWorkerKey: detailOrigin.workerKey } : {}),
     inventoryEvidenceVersion: item.inventoryEvidence?.version >= 2 ? item.inventoryEvidence.version : null,
     phoneValuationPolicy: item.inventoryEvidence?.phoneValuationPolicy || null,
     exclusionEvidence: item.inventoryEvidence?.exclusionEvidence || [],
@@ -10992,15 +10997,15 @@ function compactCompanyProductSnapshot(item = {}, run = {}, collectedAt = "") {
     revenueType: "estimated",
     actualRevenueAvailable: false,
     runId: run.id || "",
-    collectedAt: collectedAt || "",
+    collectedAt: detailObservedAt,
     productsRunId: run.id || "",
-    productsCollectedAt: collectedAt || "",
+    productsCollectedAt: detailObservedAt,
     productCapacityCorrectionSignature: typeof productCapacityCorrectionSignature === "function" ? productCapacityCorrectionSignature({ manualCorrection: item.companyManualCorrection }) : "",
     productCapacityEvidence: typeof observedProductCapacityEvidence === "function" ? observedProductCapacityEvidence(item,
       { companyId: item.companyId || (item.placeId || item.place_id ? `cmp_place_${item.placeId || item.place_id}` : ""), manualCorrection: item.companyManualCorrection },
-      { runId: run.id || "", collectedAt }) : [],
+      { runId: detailOrigin?.sourceRunId || run.id || "", collectedAt: detailObservedAt }) : [],
     dailyRunId: run.id || "",
-    dailyCollectedAt: collectedAt || "",
+    dailyCollectedAt: detailObservedAt,
     dateRange: { start: dates[0] || "", end: dates.at(-1) || "" },
     summary: {
       productCount: productProfile.products.length,
@@ -11563,7 +11568,7 @@ function updateCompanyInventory(company, entity) {
   const isSameRun = Boolean(entity.runId && currentLatest.runId && entity.runId === currentLatest.runId);
   const nextLatest = {
     runId: entity.runId,
-    collectedAt: entity.collectedAt,
+    collectedAt: entity.productSnapshot?.detailSourceRunId ? entity.productSnapshot.collectedAt : entity.collectedAt,
     sourceRole: entity.sourceRole || "",
     collectionSource: entity.collectionSource || "",
     collectionSourceLabel: entity.collectionSourceLabel || "",
@@ -15802,7 +15807,6 @@ function buildHistoryObservations(data, collectedAt) {
   const run = data?.run || {};
   const dbRoute = runCollectionDbRoute(run);
   const checkIn = run.checkIn || runDateFromId(run.id) || kstDate(0);
-  const collectedDate = collectedAt ? kstDayKeyFromValue(collectedAt) : (runDateFromId(run.id) || kstDate(0));
   const keyword = run.keyword || run.label || "";
   const keywordKey = compactKeyword(keyword).toLowerCase();
   const items = data?.availability?.items || [];
@@ -15811,6 +15815,9 @@ function buildHistoryObservations(data, collectedAt) {
   for (const item of items) {
     const companyKey = item.companyId || compactKeyword(item.name || "").toLowerCase();
     if (!companyKey) continue;
+    const detailOrigin = item.naverBookingDetailOrigin;
+    const detailObservedAt = detailOrigin?.observedAt || collectedAt;
+    const collectedDate = detailObservedAt ? kstDayKeyFromValue(detailObservedAt) : (runDateFromId(run.id) || kstDate(0));
 
     for (const productType of ["lodging", "dayuse"]) {
       const series = historySeriesForItem(item, productType, checkIn);
@@ -15851,8 +15858,12 @@ function buildHistoryObservations(data, collectedAt) {
           collectionProfileLabel: run.collectionProfileLabel || "",
           collectionDbRoute: dbRoute.key || "",
           collectionDbRouteLabel: dbRoute.label || "",
-          collectedAt,
+          collectedAt: detailObservedAt,
           collectedDate,
+          ...(detailOrigin ? {
+            detailReused: true, detailSourceRunId: detailOrigin.sourceRunId,
+            detailSourceWorkerKey: detailOrigin.workerKey, rankObservedAt: collectedAt
+          } : {}),
           stayDate: row.stayDate,
           leadTimeDays,
           companyName: item.name || "",
@@ -16826,6 +16837,8 @@ function summarizeAvailabilityRows(rows, baseDir = "", capacityCompanies = [], c
     const naverChannelObservation = naverChannelObservationFromItem({ ...row, naverOtaExposures });
     const placeId = extractNaverPlaceId(row);
     const bookingBusinessId = availabilityBookingBusinessId(row);
+    const detail = collectionRange.placeDetailOrigins?.get(placeId);
+    const reusedDetail = detail?.businessId === bookingBusinessId ? detail : null;
     const searchRegion = rowSearchRegion(row);
     const addressRegion = rowAddressRegion(row);
     const boundary = regionBoundaryInfo(searchRegion, addressRegion, row["주소"] || row.address || row.location || "");
@@ -16835,7 +16848,11 @@ function summarizeAvailabilityRows(rows, baseDir = "", capacityCompanies = [], c
       placeId,
       place_id: placeId,
       bookingBusinessId,
-      collectionProductCoverage: collectionCapacityCoverageForBusiness(collectionRange.productCoverage, bookingBusinessId),
+      collectionProductCoverage: collectionCapacityCoverageForBusiness(
+        reusedDetail ? { targets: [reusedDetail.coverage] } : collectionRange.productCoverage, bookingBusinessId),
+      ...(reusedDetail ? { naverBookingDetailOrigin: {
+        sourceRunId: reusedDetail.sourceRunId, workerKey: reusedDetail.workerKey, observedAt: reusedDetail.observedAt
+      } } : {}),
       rank: numericField(row, ["overall_rank", "순위", "rank_or_order"]) || byPlace.size + 1,
       name: row["업체명"] || row.name || "확인불가",
       keyword: row["기준키워드"] || row["검색키워드"] || row.keyword || collectionRange.keyword || "",
@@ -16972,7 +16989,7 @@ function summarizeAvailabilityRows(rows, baseDir = "", capacityCompanies = [], c
   const items = availabilityItems
     .map((item) => applyInventoryEvidence(withIndexedCompanyInventoryCapacity({
       ...item,
-      inventoryObservedAt: collectionRange.collectedAt || "",
+      inventoryObservedAt: item.naverBookingDetailOrigin?.observedAt || collectionRange.collectedAt || "",
       ...(item.itemDetails.length || item.weeklyProductDetails.length ? {
         checkIn: collectionRange.checkIn || "",
         bookingRangeDays: Number(collectionRange.bookingRangeDays || 0)
@@ -18564,7 +18581,8 @@ async function loadRun(runId, options = {}) {
     keyword: manifest?.keyword || conditions.keyword || "",
     checkIn: manifest?.checkIn || conditions.checkIn || runDateFromId(runId),
     bookingRangeDays: manifest?.bookingRangeDays || 1,
-    productCoverage: manifest?.productCoverage || null
+    productCoverage: manifest?.productCoverage || null,
+    placeDetailOrigins: derivedUpdatesAllowed ? manifestPlaceDetailOrigins(manifest) : null
   });
   const ranking = summarizeRankingRows(overallRows, adRows, regionalRows, availability);
   const demandStructure = buildDemandStructure({
@@ -18635,7 +18653,7 @@ async function loadRun(runId, options = {}) {
         platform: platformFile,
         yeogiManual: yeogiManualFile,
         report: reportFile,
-        all: files
+        all: files.filter(file => file !== PLACE_DETAIL_ARTIFACT)
       }
     },
     stats,
@@ -19164,6 +19182,20 @@ function scheduledCrawlerPacingEnv(payload = {}, checkIn = "") {
   };
 }
 
+async function collectionContextForCrawl(payload, plan, adults) {
+  const context = await historicalBookingContext();
+  if (payload.rotationCollection !== true || payload.scheduledCollection !== true) return context;
+  const scope = placeDetailScope({ ...plan, adults, trigger: payload.trigger });
+  if (!scope) return context;
+  const { items: slots } = collectionRotationScheduler.history({ from: scope.checkIn, to: scope.checkIn, limit: 7 });
+  const current = slots.find(slot => slot.id === payload.scheduleOccurrenceId && slot.status === "running"
+    && slot.workerKey === plan.workerKey && slot.keyword === plan.keyword);
+  const placeDetailReuse = await readCommittedPlaceDetails({
+    outputsDir: OUTPUTS_DIR, slots, slotId: current?.id, scope, observedAt: new Date().toISOString()
+  });
+  return { ...context, placeDetailReuse };
+}
+
 async function runCrawlerInternal(payload) {
   if(payload.rotationCollection) {
     if(!collectionRotationScheduler.isEnabled()) throw Object.assign(new Error("공동 순환예약이 일시정지되었습니다."),{code:"COLLECTION_ROTATION_PAUSED",statusCode:409});
@@ -19216,11 +19248,13 @@ async function runCrawlerInternal(payload) {
     await assertCollectorReady("web");
     if(payload.trigger==="scheduled" && pausedScheduleOccurrences.has(payload.scheduleOccurrenceId) && (crawlLane().activeCrawlJob?.waiterCount||1)<=1) throw Object.assign(new Error("예약이 일시정지되었습니다."),{code:"COLLECTOR_SCHEDULE_PAUSED",cancelled:true});
     const expected = {...plan,adults:Number(payload.adults||2),workerKey:"web",trigger:payload.trigger||"manual",scheduledCollection:payload.scheduledCollection===true,queueDeadline:payload.queueDeadline};
-    const completed = await collectorWeb.run({keyword,env,payload:expected,jobId:crawlLane().activeCrawlJob.id,context:await historicalBookingContext(),
+    const context = await collectionContextForCrawl(payload, plan, expected.adults);
+    const completed = await collectorWeb.run({keyword,env,payload:expected,jobId:crawlLane().activeCrawlJob.id,context,
       onChild: child => { crawlLane().activeCrawlChild=child; },
       isCancelled: () => crawlLane().activeCrawlCancelRequested
     });
     const output=completed.manifest, runId=completed.runId, collectionQuality=completed.collectionQuality;
+    if (collectionQuality?.status !== "blocked") assertConsumedPlaceDetails(output, context.placeDetailReuse, runId);
     return {output,runId,history:null,collectionQuality,workerKey:"web",trigger:payload.trigger||"manual"};
   }
 
@@ -19239,12 +19273,13 @@ async function runCrawlerInternal(payload) {
       ...(payload.scheduleOccurrenceId ? {scheduleOccurrenceId:payload.scheduleOccurrenceId} : {}),
       ...(payload.clientRequestId ? {clientRequestId:payload.clientRequestId} : {})
     };
+    const context = await collectionContextForCrawl(payload, plan, expected.adults);
     const completed = await dispatchCollector({
       broker: collectorBrokerForLane(), keyword, env, payload: expected,
       ...(payload.rotationCollection ? {queuedTimeoutMs:120000,preserveUnclaimedPause:true} : {}),
       queueDeadline: payload.queueDeadline,
       shouldCancelQueued: () => payload.trigger==="scheduled" && (pausedScheduleOccurrences.has(payload.scheduleOccurrenceId) || (payload.rotationCollection && !collectionRotationScheduler.isEnabled())) && (crawlLane().activeCrawlJob?.waiterCount||1)<=1,
-      context: await historicalBookingContext(),
+      context,
       onJob: id => { crawlLane().activeCollectorJobId = id; },
       isCancelled: () => crawlLane().activeCrawlCancelRequested
     });
@@ -19253,6 +19288,8 @@ async function runCrawlerInternal(payload) {
     const collectionQuality = await inspectDailyCollectionResult({ output, runId }, expected);
     if (collectionQuality?.status === "blocked") {
       await stopCollectorLane(crawlLane().key);
+    } else {
+      assertConsumedPlaceDetails(output, context.placeDetailReuse, runId);
     }
     return { output, runId, history:null, collectionQuality, workerKey:payload.workerKey || "manual", trigger:payload.trigger || "manual" };
   }
@@ -19336,7 +19373,8 @@ async function serveStatic(reqUrl, res, req = { method: "GET", headers: {} }) {
 async function serveOutput(reqUrl, res) {
   const relative = reqUrl.pathname.replace(/^\/outputs\//, "");
   const filePath = safeJoin(OUTPUTS_DIR, relative);
-  if (!filePath || !fs.existsSync(filePath) || (await fsp.stat(filePath)).isDirectory()) return notFound(res);
+  if (!filePath || path.basename(filePath).toLowerCase() === PLACE_DETAIL_ARTIFACT
+      || !fs.existsSync(filePath) || (await fsp.stat(filePath)).isDirectory()) return notFound(res);
   const ext = path.extname(filePath).toLowerCase();
   send(res, 200, await fsp.readFile(filePath), MIME_TYPES[ext] || "application/octet-stream");
 }

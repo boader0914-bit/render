@@ -13,6 +13,7 @@ const REASON_LABELS = {
   collection_profile_missing: "수집 조건 기록 부족", quality_metadata_missing: "수집 상태를 판단할 기록 부족",
   booking_targets_incomplete: "일부 업체의 상세 조회 누락", booking_schedule_responses_incomplete: "일부 날짜의 예약 응답 미확보",
   booking_results_incomplete: "일부 업체의 예약 상세 미확보", auxiliary_ota_incomplete: "일부 보조 예약 채널 확인 실패",
+  place_detail_reuse_invalid: "재사용 상세 근거 검증 실패",
   product_coverage_missing: "상품별 조회 범위 기록 없음", product_coverage_invalid: "상품별 조회 범위 기록 불일치",
   product_list_incomplete: "일부 업체의 상품 목록 미확보", product_targets_truncated: "상품 수 제한으로 일부 상세 조회 제외",
   product_targets_incomplete: "일부 상품의 상세 조회 누락", product_day_targets_incomplete: "일부 상품·날짜의 예약 응답 미확보",

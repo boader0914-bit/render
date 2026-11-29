@@ -492,6 +492,31 @@ const unrelatedProjection = context.summarizeAvailabilityRows([{ ...limitedRow, 
 assert.equal(unrelatedProjection.collectionProductCoverage, null);
 assert.equal(unrelatedProjection.capacityReview.codes.includes("product_targets_truncated"), false, "other businesses do not inherit a keyword-wide cap warning");
 
+const sharedRow = { ...limitedRow, placeId: "1779393568", bookingBusinessId: "1680978", overall_rank: 7 };
+const originalDetailTime = "2026-09-26T01:04:00.000Z", newRankTime = "2026-09-26T03:05:00.000Z";
+const sharedOrigin = {
+  businessId: sharedRow.bookingBusinessId, sourceRunId: "gapyeong_origin", workerKey: "web", observedAt: originalDetailTime,
+  coverage: { ...coverageReceipt.targets[0], eligible: 1, queried: 1, truncated: 0,
+    days: [{ date: "2026-09-26", eligible: 1, queried: 1, succeeded: 1, failed: 0, truncated: 0 }] }
+};
+const sharedRange = {
+  checkIn: "2026-09-26", collectedAt: newRankTime, placeDetailOrigins: new Map([[sharedRow.placeId, sharedOrigin]])
+};
+const sharedItem = context.summarizeAvailabilityRows([sharedRow], "", [], sharedRange).items[0];
+assert.equal(sharedItem.rank, 7);
+assert.equal(sharedItem.collectionProductCoverage.days[0].succeeded, 1);
+assert.equal(sharedItem.inventoryObservedAt, originalDetailTime);
+const sharedHistory = context.buildHistoryObservations({
+  run: { id: "pocheon_new_rank", keyword: "포천글램핑", checkIn: sharedRange.checkIn },
+  availability: { items: [{ ...sharedItem, companyId: "cmp_place_1779393568" }] }
+}, newRankTime);
+assert.ok(sharedHistory.length);
+assert.ok(sharedHistory.every(row => row.runId === "pocheon_new_rank" && row.keywordKey === "포천글램핑"
+  && row.detailSourceRunId === "gapyeong_origin" && row.collectedAt === originalDetailTime && row.rankObservedAt === newRankTime));
+const wrongBusiness = context.summarizeAvailabilityRows([{ ...sharedRow, bookingBusinessId: "222" }], "", [], sharedRange).items[0];
+assert.equal(wrongBusiness.naverBookingDetailOrigin, undefined);
+assert.equal(wrongBusiness.inventoryObservedAt, newRankTime);
+
 for (const [mode, scheduleStatus] of [["inspect", "not_requested"], ["lodging_only", "excluded"], ["detail", "not_requested_basic"]]) {
   for (const presence of ["present", "unknown", "absent"]) {
     const unqueriedRow = { placeId: "day-use-unqueried", name: "검증업체", totalRooms: 10, availableRooms: 5,

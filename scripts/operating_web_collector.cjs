@@ -127,6 +127,8 @@ function createOperatingWebCollector({ dataDir, outputsDir, root, spawnImpl = sp
       if (info.isDirectory()) await checkedTree(file, `${relative}/`, files);
       else if (info.isFile()) {
         if (info.size > 64 * 1024 * 1024 || files.length >= 2048) throw fault("COLLECTOR_ARTIFACT_TOO_LARGE");
+        if (relative === "naver_place_details_v1.json.gz"
+          && info.size > require("./lib/collection_place_detail_reuse.cjs").MAX_PLACE_DETAIL_FILE_BYTES) throw fault("COLLECTOR_ARTIFACT_TOO_LARGE");
         files.push({ name: relative, size: info.size });
       } else throw fault("COLLECTOR_ARTIFACT_INVALID");
     }
@@ -177,8 +179,22 @@ function createOperatingWebCollector({ dataDir, outputsDir, root, spawnImpl = sp
     const quality = await inspectResult({ output: manifest, runId }, { ...payload, keyword });
     return {manifest, runId, directory, files, quality};
   }
-  async function verify(stagingOutputs, keyword, env, payload, jobId, token, exitCode, assertCanFinish) {
-    const {manifest, runId, directory, quality} = await validateOutputs(stagingOutputs, keyword, env, payload, jobId, token, exitCode);
+  async function verify(stagingOutputs, keyword, env, payload, jobId, token, exitCode, assertCanFinish, placeDetailInput) {
+    const {manifest, runId, directory, quality, files} = await validateOutputs(stagingOutputs, keyword, env, payload, jobId, token, exitCode);
+    if (quality.status !== "blocked") {
+      require("./lib/collection_place_detail_sources.cjs").assertConsumedPlaceDetails(manifest, placeDetailInput, runId);
+      if (placeDetailInput && ["complete", "partial"].includes(quality.status)) {
+        const { PLACE_DETAIL_ARTIFACT, MAX_PLACE_DETAIL_FILE_BYTES } = require("./lib/collection_place_detail_reuse.cjs");
+        const artifact = manifest.naverPlaceDetailArtifact, file = files.find(item => item.name === PLACE_DETAIL_ARTIFACT);
+        if (artifact?.version !== 1 || !Number.isSafeInteger(artifact.count) || artifact.count < 0 || artifact.count > 20
+          || !Number.isSafeInteger(artifact.bytes) || artifact.bytes < 1 || artifact.bytes > MAX_PLACE_DETAIL_FILE_BYTES
+          || !/^[a-f0-9]{64}$/.test(artifact.sha256 || "") || !file || file.size !== artifact.bytes
+          || crypto.createHash("sha256").update(await fs.readFile(path.join(directory, PLACE_DETAIL_ARTIFACT))).digest("hex") !== artifact.sha256
+          || manifest.fileRoles?.naverPlaceDetails !== PLACE_DETAIL_ARTIFACT || !manifest.files?.includes(PLACE_DETAIL_ARTIFACT)) {
+          throw fault("COLLECTION_PLACE_DETAIL_EVIDENCE_INVALID");
+        }
+      }
+    }
     // Reserve the final directory exclusively. Publish the manifest last so a
     // partially transferred directory cannot appear as an accepted result.
     assertCanFinish();
@@ -236,6 +252,25 @@ function createOperatingWebCollector({ dataDir, outputsDir, root, spawnImpl = sp
         || Buffer.byteLength(JSON.stringify(historical)) > 900000) throw fault("COLLECTOR_CONTEXT_INVALID");
       const contextFile = path.join(locations.config, "historical-booking-businesses.json");
       await fs.writeFile(contextFile, JSON.stringify(historical), { flag: "wx", mode: 0o600 });
+      let placeDetailInputFile = null, placeDetailInput = null;
+      if (Object.hasOwn(context, "placeDetailReuse")) {
+        try {
+          const { placeDetailScopeForJob, validatePlaceDetailInput, MAX_PLACE_DETAIL_BYTES } = require("./lib/collection_place_detail_reuse.cjs");
+          const scope = placeDetailScopeForJob({ keyword, workerKey: "web", trigger, env: suppliedEnv, payload });
+          const input = scope && validatePlaceDetailInput(context.placeDetailReuse, scope);
+          if (!input) throw new Error();
+          const bytes = Buffer.from(JSON.stringify(input));
+          if (bytes.length > MAX_PLACE_DETAIL_BYTES) throw new Error();
+          const storage = await fs.statfs(locations.config);
+          if (Number(storage.bavail) * Number(storage.bsize) < 200 * 1024 * 1024 + bytes.length) throw fault("COLLECTOR_DISK_LOW");
+          placeDetailInputFile = path.join(locations.config, "place-detail-reuse-input-v1.json");
+          await fs.writeFile(placeDetailInputFile, bytes, { flag: "wx", mode: 0o600 });
+          placeDetailInput = JSON.parse(bytes.toString("utf8"));
+        } catch (error) {
+          if (error.code === "COLLECTOR_DISK_LOW") throw error;
+          throw fault("COLLECTOR_PLACE_DETAIL_INPUT_FAILED");
+        }
+      }
       const token = crypto.randomBytes(12).toString("hex").replace(/[0-9a-f]/g, value => String.fromCharCode(97 + parseInt(value, 16)));
       const observed = new Date(Date.now() + 9 * 3600000).toISOString();
       const stamp = observed.slice(0, 10).replaceAll("-", "") + "_" + observed.slice(11, 19).replaceAll(":", "");
@@ -247,6 +282,7 @@ function createOperatingWebCollector({ dataDir, outputsDir, root, spawnImpl = sp
         HISTORY_BOOKING_BUSINESS_CONTEXT_FILE: contextFile, COLLECTOR_WEB_RUNTIME: "1", COLLECTOR_WORKER_RUNTIME: "0", COLLECTOR_WORKER_KEY: "web",
         COLLECTOR_TRIGGER: trigger, COLLECTOR_ENGINE: "operating-web-v2", COLLECTOR_JOB_ID: jobId, COLLECTOR_RUN_TOKEN: token,
         SCHEDULED_COLLECTION: trigger === "scheduled" ? "1" : "0", NAVER_REQUEST_PACING_ENABLED: "0", RUN_STAMP: stamp });
+      if (placeDetailInputFile) env.COLLECTOR_PLACE_DETAIL_REUSE_FILE = placeDetailInputFile;
       if (runtime.stopCode || isCancelled()) throw fault(runtime.stopCode || "CRAWL_CANCELLED");
       assertWithinSchedule();
       const child = spawnImpl(process.execPath, [path.join(root, "scripts", "gyeongnam_glamping_crawl.cjs"), keyword],
@@ -300,7 +336,7 @@ function createOperatingWebCollector({ dataDir, outputsDir, root, spawnImpl = sp
         if (!outputs.length) throw fault(startupCode || "COLLECTOR_CRAWL_FAILED");
       }
       try { onProgress("Verifying collected outputs...\n"); } catch {}
-      const result = await verify(locations.outputs, keyword, env, payload, jobId, token, outcome.code, assertCanFinish);
+      const result = await verify(locations.outputs, keyword, env, payload, jobId, token, outcome.code, assertCanFinish, placeDetailInput);
       assertCanFinish();
       if (result.collectionQuality.status === "blocked" && !blocked) {
         blocked = true; await halt("COLLECTOR_PROVIDER_BLOCKED"); await onProviderBlocked();
