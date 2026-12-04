@@ -1,0 +1,146 @@
+.keyword-monthly-verified-periods {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  margin-block-end: 12px;
+  color: var(--text-primary, #172235);
+  background: var(--surface-card, #fff);
+  border: 1px solid var(--border-subtle, #dce4df);
+  border-radius: 10px;
+}
+
+.keyword-monthly-verified-periods [hidden],
+.keyword-monthly-verified-periods[hidden] {
+  display: none;
+}
+
+.keyword-monthly-verified-periods > summary {
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 11px 16px;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.kmvp-body {
+  min-width: 0;
+  padding: 0 16px 16px;
+  overflow-wrap: anywhere;
+}
+
+.kmvp-note,
+.kmvp-status {
+  color: var(--text-secondary, #5e6975);
+  font-size: 0.875rem;
+}
+
+.kmvp-status:empty {
+  margin: 0;
+}
+
+.kmvp-select,
+.kmvp-dates {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
+.kmvp-select select,
+.kmvp-retry {
+  box-sizing: border-box;
+  min-height: 44px;
+  max-width: 100%;
+  padding: 7px 10px;
+  color: inherit;
+  background: var(--surface-control, #f3f6f3);
+  border: 1px solid var(--border-subtle, #dce4df);
+  border-radius: 6px;
+  font: inherit;
+}
+
+.kmvp-retry {
+  cursor: pointer;
+}
+
+.kmvp-dates {
+  margin-block: 12px;
+}
+
+.kmvp-figures {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.kmvp-figures > div {
+  min-width: 0;
+  padding: 10px;
+  background: var(--surface-control, #f3f6f3);
+  border-radius: 6px;
+}
+
+.kmvp-figures dt {
+  color: var(--text-secondary, #5e6975);
+  font-size: 0.875rem;
+}
+
+.kmvp-figures dd {
+  margin: 4px 0 0;
+  font-weight: 700;
+}
+
+.kmvp-table-section h3 {
+  margin: 18px 0 6px;
+  font-size: 1rem;
+}
+
+.kmvp-table-scroll {
+  max-width: 100%;
+  overflow: auto;
+  overscroll-behavior-x: contain;
+  border: 1px solid var(--border-subtle, #dce4df);
+  border-radius: 6px;
+}
+
+.kmvp-table-scroll table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+}
+
+.kmvp-table-scroll th,
+.kmvp-table-scroll td {
+  padding: 7px 10px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.kmvp-table-scroll :is(th, td):not(:first-child) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.kmvp-table-scroll :is(th, td).kmvp-table-text {
+  text-align: left;
+}
+
+.kmvp-table-scroll thead {
+  background: var(--surface-control, #f3f6f3);
+}
+
+.kmvp-table-scroll tbody tr + tr {
+  border-top: 1px solid var(--border-subtle, #dce4df);
+}
+
+.keyword-monthly-verified-periods :is(summary, select, button, .kmvp-table-scroll):focus-visible {
+  outline: 2px solid var(--accent, #3e7565);
+  outline-offset: 2px;
+}
+
+@media (max-width: 640px) {
+  .kmvp-select select {
+    font-size: 16px;
+  }
+}
