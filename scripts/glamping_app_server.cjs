@@ -62,6 +62,7 @@ const { createMonthlyReportHttpHandler } = require("./lib/monthly_report_http.cj
 const { createKeywordMonthlyBundleAnalysis } = require("./lib/keyword_monthly_bundle.cjs");
 const { createKeywordMonthlyHttpHandler } = require("./lib/keyword_monthly_http.cjs");
 const { createKeywordMonthlyVerifiedPeriodsHandler } = require("./lib/keyword_monthly_verified_periods.cjs");
+const { createKeywordMonthlyVerifiedDecemberHandler } = require("./lib/keyword_monthly_verified_december.cjs");
 const { createKeywordMonthlyRequestDiagnostics } = require("./lib/keyword_monthly_request_diagnostics.cjs");
 const { createKeywordMonthlyHttpReadAdmission } = require("./lib/keyword_monthly_http_read_admission.cjs");
 const { createKeywordMonthlySavedReadService } = require("./lib/keyword_monthly_saved_read_service.cjs");
@@ -942,6 +943,9 @@ const handleKeywordMonthly = createKeywordMonthlyHttpHandler({
   readRefreshStatus: () => keywordMonthlyRefreshIntegration.status()
 });
 const handleKeywordMonthlyVerifiedPeriods = createKeywordMonthlyVerifiedPeriodsHandler({
+  dataDir: DATA_DIR, requireAdmin: requireAdminSession, send
+});
+const handleKeywordMonthlyVerifiedDecember = createKeywordMonthlyVerifiedDecemberHandler({
   dataDir: DATA_DIR, requireAdmin: requireAdminSession, send
 });
 // Search demand uses its own immutable metadata, queue and provider budgets.
@@ -19694,6 +19698,7 @@ async function route(req, res) {
 
     if (await handleSearchDemand(req, res, reqUrl, session)) return;
     if (await handleKeywordMonthlyVerifiedPeriods(req, res, reqUrl, session)) return;
+    if (await handleKeywordMonthlyVerifiedDecember(req, res, reqUrl, session)) return;
     if (await handleKeywordMonthly(req, res, reqUrl, session)) return;
     if (await handleMonthlyReport(req, res, reqUrl, session)) return;
     if (await handleIndustryAnalysis(req, res, reqUrl, session)) return;

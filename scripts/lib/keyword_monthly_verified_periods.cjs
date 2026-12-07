@@ -25,9 +25,10 @@ async function checkedDirectory(file) {
   return stat;
 }
 
-async function readSnapshot(dataDir) {
+async function readVerifiedMonthlySnapshot(dataDir, directoryName) {
+  check(typeof directoryName === "string" && /^keyword-monthly-verified-[a-z]+-v1$/.test(directoryName));
   const operations = path.join(dataDir, "operations");
-  const directory = path.join(operations, "keyword-monthly-verified-periods-v1");
+  const directory = path.join(operations, directoryName);
   const file = path.join(directory, "report.json");
   let locations;
   let before;
@@ -176,7 +177,7 @@ function createKeywordMonthlyVerifiedPeriodsHandler({ dataDir, requireAdmin, sen
     }
     let result;
     try {
-      const input = await readSnapshot(dataDir);
+      const input = await readVerifiedMonthlySnapshot(dataDir, "keyword-monthly-verified-periods-v1");
       result = input === null ? { schemaVersion: 1, status: "empty", reports: [] } : parseVerifiedPeriods(input);
     } catch {
       reply(503, { schemaVersion: 1, status: "needs_verification", code: FILE_ERROR,
@@ -188,4 +189,4 @@ function createKeywordMonthlyVerifiedPeriodsHandler({ dataDir, requireAdmin, sen
   };
 }
 
-module.exports = { createKeywordMonthlyVerifiedPeriodsHandler, parseVerifiedPeriods };
+module.exports = { createKeywordMonthlyVerifiedPeriodsHandler, parseVerifiedPeriods, readVerifiedMonthlySnapshot };
