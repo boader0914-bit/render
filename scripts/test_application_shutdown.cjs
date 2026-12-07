@@ -64,15 +64,23 @@ test("invalid lifecycle inputs cannot install hidden handlers or unbounded shutd
   }
 });
 
-test("the actual appserver explicitly installs its refresh drain on the HTTP server", () => {
+test("the appserver shutdown drains both monthly workers before propagating a failure", async () => {
   const source = fs.readFileSync(path.join(__dirname, "glamping_app_server.cjs"), "utf8");
   const start = source.indexOf("const server = http.createServer("), end = source.indexOf("\nfunction localNetworkUrls", start);
-  assert.ok(start > 0 && end > start); let supplied, calls = 0;
-  const server = new EventEmitter();
+  assert.ok(start > 0 && end > start);
+  const server = new EventEmitter(), calls = [], background = gate(), failure = Error("canonical worker unavailable");
+  let supplied, finished = false;
   vm.runInNewContext(source.slice(start, end), { http: { createServer: () => server }, route() {},
     insightIntegration: null, searchDemandScheduler: { stop() {} },
-    keywordMonthlyRefreshIntegration: { close: () => { calls++; return Promise.resolve(); } },
+    keywordMonthlyRefreshIntegration: { async close() { calls.push("canonical"); throw failure; } },
+    keywordMonthlyVerifiedDecemberAutoRefresh: { close() { calls.push("verified"); return background.promise; } },
     installApplicationShutdown: options => { supplied = options; } });
-  assert.equal(supplied.server, server); assert.equal(calls, 0);
-  supplied.closeDerivedWork(); assert.equal(calls, 1);
+  assert.equal(supplied.server, server);
+  assert.deepEqual(calls, []);
+  const outcome = supplied.closeDerivedWork().catch(error => { finished = true; return error; });
+  await turn();
+  assert.deepEqual(calls, ["canonical", "verified"]);
+  assert.equal(finished, false);
+  background.resolve();
+  assert.equal(await outcome, failure);
 });

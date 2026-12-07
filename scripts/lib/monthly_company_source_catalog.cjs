@@ -84,13 +84,17 @@ function compactMonthlyCapacityCompany(company) {
 
 function createMonthlyCompanySourceCatalog({ dataDir, readRevision, loadFullCatalog, projectCapacityCompany,
   version = "monthly-company-source-v1", maxCatalogBytes = 24 * 1024 * 1024, maxCompanyBytes = 32 * 1024 * 1024,
-  maxGenerationBytes = 512 * 1024 * 1024, maxStoredGenerations = 6, maxStoredBytes = maxGenerationBytes * 6, useSourceReadValidationBoundary = false, shareFrozenCatalogMetadata = false } = {}) {
+  maxGenerationBytes = 512 * 1024 * 1024, maxStoredGenerations = 6, maxStoredBytes = maxGenerationBytes * 6, useSourceReadValidationBoundary = false, shareFrozenCatalogMetadata = false,
+  privateCatalogRoot = null } = {}) {
   if (!dataDir || [readRevision, loadFullCatalog, projectCapacityCompany].some(fn => typeof fn !== "function") || typeof version !== "string" || !version
     || [maxCatalogBytes, maxCompanyBytes, maxGenerationBytes, maxStoredBytes].some(value => !Number.isSafeInteger(value) || value < 128)
     || !Number.isSafeInteger(maxStoredGenerations) || maxStoredGenerations < 3 || maxStoredGenerations > 64) throw new TypeError("Verified company-source catalog inputs are required");
   if (typeof useSourceReadValidationBoundary !== "boolean") throw new TypeError("Source-read validation opt-in must be boolean");
   if (typeof shareFrozenCatalogMetadata !== "boolean") throw new TypeError("Frozen catalog sharing opt-in must be boolean");
-  const directory = path.join(path.resolve(dataDir), "monthly_reports", "company_sources"), pointerFile = path.join(directory, "current.json");
+  const rootDir = path.resolve(dataDir);
+  if (privateCatalogRoot !== null && (privateCatalogRoot !== rootDir || privateCatalogRoot === path.parse(rootDir).root))
+    throw new TypeError("Private catalog root must be the existing explicit data copy");
+  const directory = path.join(rootDir, "monthly_reports", "company_sources"), pointerFile = path.join(directory, "current.json");
   const codeVersion = sha(native.readFileSync(__filename)), schemaVersion = 1;
   const calculationVersion = sha(JSON.stringify([version, codeVersion, Function.prototype.toString.call(projectCapacityCompany)]));
   let memory = null, serial = Promise.resolve();
@@ -106,11 +110,29 @@ function createMonthlyCompanySourceCatalog({ dataDir, readRevision, loadFullCata
     try { value = await readRevision(); } catch { fail("MONTHLY_COMPANY_SOURCE_REVISION_UNAVAILABLE"); }
     need(typeof value === "string" && value.length > 0 && value.length <= 1024, "MONTHLY_COMPANY_SOURCE_REVISION_UNAVAILABLE"); return value;
   }
+  let privateRootPin;
+  async function assertPrivateRoot() {
+    const rootStat = await fs.lstat(privateCatalogRoot, { bigint: true });
+    need(rootStat.isDirectory() && !rootStat.isSymbolicLink()
+      && (process.platform === "win32" || rootStat.uid === BigInt(process.getuid()) && (rootStat.mode & 0o077n) === 0n)
+      && path.resolve(await fs.realpath(privateCatalogRoot)) === privateCatalogRoot, "MONTHLY_COMPANY_SOURCE_DIRECTORY_INVALID");
+    const pin = [rootStat.dev, rootStat.ino, rootStat.uid, rootStat.gid, rootStat.mode].map(String).join(":");
+    if (privateRootPin === undefined) privateRootPin = pin;
+    need(pin === privateRootPin, "MONTHLY_COMPANY_SOURCE_DIRECTORY_INVALID");
+  }
   async function safeDirectory(file, create = false) {
+    const resolved = path.resolve(file), root = privateCatalogRoot === null ? path.parse(resolved).root : privateCatalogRoot;
+    const relative = path.relative(root, resolved);
+    if (privateCatalogRoot !== null) {
+      need(relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative),
+        "MONTHLY_COMPANY_SOURCE_DIRECTORY_INVALID");
+      // The Linux worker permits reads only under its own private scratch.
+      // The already-created root is verified/pinned without opening ancestors.
+      await assertPrivateRoot();
+    }
     if (create) {
-      const resolved = path.resolve(file), root = path.parse(resolved).root;
       let current = root;
-      for (const part of resolved.slice(root.length).split(path.sep).filter(Boolean)) {
+      for (const part of relative.split(path.sep).filter(Boolean)) {
         current = path.join(current, part);
         try { const prior = await fs.lstat(current); need(prior.isDirectory() && !prior.isSymbolicLink(), "MONTHLY_COMPANY_SOURCE_DIRECTORY_INVALID"); }
         catch (error) { if (error.code !== "ENOENT") throw error; await fs.mkdir(current, { mode: 0o700 }); }
@@ -118,6 +140,7 @@ function createMonthlyCompanySourceCatalog({ dataDir, readRevision, loadFullCata
       }
     }
     const value = await fs.lstat(file); need(value.isDirectory() && !value.isSymbolicLink() && path.resolve(await fs.realpath(file)) === path.resolve(file), "MONTHLY_COMPANY_SOURCE_DIRECTORY_INVALID");
+    if (privateCatalogRoot !== null) await assertPrivateRoot();
   }
   async function readBytes(file, limit) {
     const before = await fs.lstat(file, { bigint: true }); need(before.isFile() && !before.isSymbolicLink() && before.size <= BigInt(limit), "MONTHLY_COMPANY_SOURCE_CACHE_INVALID");

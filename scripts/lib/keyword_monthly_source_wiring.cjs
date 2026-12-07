@@ -40,13 +40,18 @@ function literalSafe(node) {
   return node.type === "CallExpression" && node.callee.type === "MemberExpression" && !node.callee.computed
     && node.callee.object.name === "Object" && node.callee.property.name === "freeze" && node.arguments.every(literalSafe);
 }
-function inspectSource(codeRoot) {
+function inspectSource(codeRoot, parseJavaScript = null) {
   need(typeof codeRoot === "string" && path.isAbsolute(codeRoot), "KEYWORD_WIRING_CODE_ROOT_REQUIRED");
   const root = path.resolve(codeRoot), filename = path.join(root, "scripts", "glamping_app_server.cjs"), raw = fs.readFileSync(filename), source = raw.toString("utf8");
-  const body = process.binding("natives")["internal/deps/acorn/acorn/dist/acorn"];
-  need(typeof body === "string", "KEYWORD_WIRING_ACORN_UNAVAILABLE"); const parser = { exports: {} };
-  new Function("exports", "module", body)(parser.exports, parser);
-  const ast = parser.exports.parse(source, { ecmaVersion: "latest", sourceType: "script" }), vars = new Map(), functions = [];
+  if (parseJavaScript === null) {
+    const body = process.binding("natives")["internal/deps/acorn/acorn/dist/acorn"];
+    need(typeof body === "string", "KEYWORD_WIRING_ACORN_UNAVAILABLE");
+    const parser = { exports: {} };
+    new Function("exports", "module", body)(parser.exports, parser);
+    parseJavaScript = parser.exports.parse;
+  }
+  need(typeof parseJavaScript === "function", "KEYWORD_WIRING_ACORN_UNAVAILABLE");
+  const ast = parseJavaScript(source, { ecmaVersion: "latest", sourceType: "script" }), vars = new Map(), functions = [];
   for (const node of ast.body) {
     if (node.type === "FunctionDeclaration") functions.push(node);
     if (node.type === "VariableDeclaration") for (const d of node.declarations) if (d.id.type === "Identifier") vars.set(d.id.name, { node, d });
@@ -57,13 +62,14 @@ function inspectSource(codeRoot) {
   return { root, filename, source, ast, vars, functions, bindings: { appSha256: sha(raw), appBytes: raw.length,
     codeFingerprint: sha(JSON.stringify(calculationFiles)), calculationFiles, appEntryExecutions: 0, providerFactories: 0, collectorFactories: 0 } };
 }
-function buildSourceWiring({ codeRoot, copyDataDir, now, readOnlyOriginalOutputs = null, streamHistoryOnly = false, incremental = null } = {}) {
+function buildSourceWiring({ codeRoot, copyDataDir, now, readOnlyOriginalOutputs = null, streamHistoryOnly = false, incremental = null, parseJavaScript = null, privateCatalogRoot = null } = {}) {
   need(typeof copyDataDir === "string" && path.isAbsolute(copyDataDir) && Number.isFinite(Date.parse(now)), "KEYWORD_WIRING_COPY_AND_CLOCK_REQUIRED");
   need(incremental === null || incremental && typeof incremental === "object" && incremental.observationIndex
     && ["ensure", "readRows", "revisionPartitions"].every(method => typeof incremental.observationIndex[method] === "function"), "KEYWORD_WIRING_INCREMENTAL_INVALID");
   const dataDir = path.resolve(copyDataDir);
   need(dataDir !== path.parse(dataDir).root && dataDir !== path.resolve("/var/data"), "KEYWORD_WIRING_PRIVATE_COPY_REQUIRED");
-  const I = inspectSource(codeRoot), req = createRequire(I.filename), quiet = () => {};
+  need(privateCatalogRoot === null || privateCatalogRoot === dataDir && streamHistoryOnly, "KEYWORD_WIRING_PRIVATE_CATALOG_ROOT");
+  const I = inspectSource(codeRoot, parseJavaScript), req = createRequire(I.filename), quiet = () => {};
   const metrics = { sourceReads: 0, savedRunLoads: 0, appEntryExecutions: 0, providerFactories: 0, collectorFactories: 0, deniedRequires: 0 };
   const privateIndexFile = path.join(dataDir, "history", "indexes", "observations.sqlite");
   let sourceOptions = null;
@@ -137,6 +143,7 @@ function buildSourceWiring({ codeRoot, copyDataDir, now, readOnlyOriginalOutputs
           }
           if (to === "createMonthlyReportSources") {
             sourceOptions = { ...args[0] };
+            if (privateCatalogRoot !== null) args[0].privateCatalogRoot = privateCatalogRoot;
             if (incremental) Object.assign(args[0], { preparedCatalogProvider: catalogProxy, readRevision: incrementalRevision, readOptionsRevision: incrementalRevision });
           }
         }
@@ -174,7 +181,7 @@ function buildSourceWiring({ codeRoot, copyDataDir, now, readOnlyOriginalOutputs
       historyIndexIntegrityScope: incremental ? "injected_incremental_index" : streamHistoryOnly ? "streaming_without_sqlite"
         : "same_full_check_inside_isolated_copy",
       observationIndexMode: incremental ? "incremental_saved_deltas" : streamHistoryOnly ? "exact_application_streaming_fallback" : "copied_data_index", originalOutputsReadOnlyReferenced: Boolean(readOnlyOriginalOutputs) },
-    assertCodeCurrent() { need(inspectSource(I.root).bindings.codeFingerprint === I.bindings.codeFingerprint, "KEYWORD_WIRING_CODE_CHANGED"); },
+    assertCodeCurrent() { need(inspectSource(I.root, parseJavaScript).bindings.codeFingerprint === I.bindings.codeFingerprint, "KEYWORD_WIRING_CODE_CHANGED"); },
     requireAllowlist: [...requireAllowlist] };
 }
 module.exports = { IMPORTS, BUILD_ORDER, literalSafe, inspectSource, buildSourceWiring };

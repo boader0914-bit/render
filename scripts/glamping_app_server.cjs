@@ -73,6 +73,7 @@ const { createSearchDemandActivation } = require("./lib/search_demand_activation
 const { createSearchDemandService } = require("./lib/search_demand_service.cjs");
 const { createSearchDemandHttpHandler } = require("./lib/search_demand_http.cjs");
 const { createKeywordMonthlyRefreshIntegration } = require("./lib/keyword_monthly_refresh_integration.cjs");
+const { createKeywordMonthlyVerifiedDecemberAutoRefresh } = require("./lib/keyword_monthly_verified_december_autorefresh.cjs");
 const { createKeywordMonthlySourceDelta } = require("./lib/keyword_monthly_source_delta.cjs");
 const { sourceStamp: keywordMonthlySourceStamp } = require("./lib/keyword_monthly_incremental_state.cjs");
 const { createTrafficConnectionChecks, parseTrafficVerificationRequest } = require("./lib/traffic_connection_checks.cjs");
@@ -928,6 +929,18 @@ const keywordMonthlyRefreshIntegration = createKeywordMonthlyRefreshIntegration(
   allowsDerivedUpdates, isCollectionIdle: keywordMonthlyCollectionsIdle,
   assertAnalyticalLeaseHeld: () => { const s = analyticalWork.status(); return s.active && s.activeKind === "keyword_monthly_refresh" && s.activePriority === "background"; },
   withSavedReadWindow: operation => analyticalWork.withSavedReadWindow(operation)
+});
+const keywordMonthlyVerifiedDecemberAutoRefresh = createKeywordMonthlyVerifiedDecemberAutoRefresh({
+  dataDir: DATA_DIR, codeRoot: ROOT,
+  readRotation: range => collectionRotationScheduler.monitorSnapshot(range),
+  readPostprocess: runId => collectionPostprocessQueue.status({ runId }),
+  allowsDerivedUpdates, isCollectionIdle: keywordMonthlyVerifiedDecemberIdle,
+  // Use the existing background lease and its isolated-child saved-read window.
+  runWork: (operation, options) => runAnalyticalWork(operation, {
+    ...options, priority: "background", kind: "keyword_monthly_refresh"
+  }),
+  withSavedReadWindow: operation => analyticalWork.withSavedReadWindow(operation),
+  logger: console
 });
 // Saved DTO reads use one bounded permit only while idle or in the isolated
 // child's explicit wait window. Legacy graphs retain the exclusive lease.
@@ -2523,6 +2536,12 @@ function keywordMonthlyCollectionsIdle() {
       return Number.isFinite(due) && !["complete", "reused", "failed", "blocked", "missed", "paused"].includes(item.status) && due - at <= 61 * 60000;
     });
   } catch { return false; }
+}
+async function keywordMonthlyVerifiedDecemberIdle() {
+  if (!keywordMonthlyCollectionsIdle()) return false;
+  const queue = await collectionPostprocessQueue.status({ limit: 0 });
+  return queue.started === true && queue.closed === false && queue.active === false && !queue.errorCode
+    && queue.counts && ["queued", "running", "held"].every(status => (queue.counts[status] ?? 0) === 0);
 }
 async function processCollectionPostprocessOwned(runId, context, analyticalWaitMs = 0) {
   const stages = { analyticalWaitMs }, began = Date.now();
@@ -20917,7 +20936,14 @@ const server = http.createServer((req, res) => {
 });
 server.once('close',()=>{if(insightIntegration?.recurringCollection)void insightIntegration.recurringCollection.stop().catch(()=>{});});
 server.once("close", () => searchDemandScheduler.stop());
-installApplicationShutdown({ server, closeDerivedWork: () => keywordMonthlyRefreshIntegration.close() });
+installApplicationShutdown({ server, closeDerivedWork: async () => {
+  const results = await Promise.allSettled([
+    Promise.resolve().then(() => keywordMonthlyRefreshIntegration.close()),
+    Promise.resolve().then(() => keywordMonthlyVerifiedDecemberAutoRefresh.close())
+  ]);
+  const failure = results.find(result => result.status === "rejected");
+  if (failure) throw failure.reason;
+} });
 
 function localNetworkUrls() {
   const interfaces = os.networkInterfaces();
@@ -21070,6 +21096,10 @@ applicationStartup.phase("seed_outputs", () => seedOutputsFromRepo())
         await collectionPostprocessQueue.start();
         keywordMonthlyRefreshIntegration.start().catch(error => console.error("keyword_monthly_refresh_start_failed",
           /^KEYWORD_[A-Z0-9_]{1,120}$/.test(error?.code || "") ? error.code : "KEYWORD_REFRESH_UNAVAILABLE"));
+        // The independent snapshot reconciles completed DB receipts after queue recovery.
+        Promise.resolve().then(() => keywordMonthlyVerifiedDecemberAutoRefresh.start()).catch(error =>
+          console.error("keyword_monthly_verified_december_start_failed",
+            /^KEYWORD_[A-Z0-9_]{1,120}$/.test(error?.code || "") ? error.code : "KEYWORD_VERIFIED_DECEMBER_UNAVAILABLE"));
       })
         .catch(error => console.error("collection_postprocess_start_failed", error.code || "unavailable"));
       const postprocessReleaseTimer = setInterval(() => {
