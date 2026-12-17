@@ -410,6 +410,7 @@ test("scheduled web HTTP 403, 429 and HTTP 200 rate-limit or captcha stop new re
     assert.equal(manifest.requestPacing.stopped, true);
     assert.equal(manifest.requestPacing.blockedStatus, status);
     assert.equal(manifest.requestPacing.blockedCode, blockedCode);
+    assert.equal(manifest.naverAttemptedQueries[0]?.responseShape, undefined);
     assertRequestTimeline(manifest, 1, { code: blockedCode || "NAVER_REQUEST_BLOCKED", httpStatus: status });
     assert.equal(allowsDerivedUpdates(manifest), false);
     assert.doesNotMatch(json + crawler.logs.join(" "), /fixture-sensitive-body|wtm-captcha-root/);
@@ -929,4 +930,68 @@ test("actual first-search failures retain safe codes, stage, HTTP status and reg
     assert.equal(manifest.requestPacing.stopped,false); assert.equal(allowsDerivedUpdates(manifest),false);
     assert.doesNotMatch(json,/private-response-body|broken|stack/);
   }
+});
+
+test("search response shape distinguishes empty, populated and alternate organic item paths", async () => {
+  const organicKey = 'accommodationSearch({"input":{"query":"가평 글램핑","display":50}})';
+  const adsKey = 'adBusinesses({"input":{"query":"가평 글램핑","businessType":"accommodation"}})';
+  const ad = { id:"2", name:"fixture-private-ad" };
+  const organic = { id:"1", name:"fixture-private-organic" };
+  for (const [business, businesses, expectedState, expectedCount] of [
+    [{ items: [], total:0 }, undefined, "empty", 0],
+    [{ items: [{ __ref:"o" }], total:7 }, undefined, "nonempty", 1],
+    [{ items: null, total:"fixture-private" }, { items: [{ __ref:"o" }] }, "items_invalid", null],
+  ]) {
+    let calls = 0;
+    const state = { ROOT_QUERY: { [organicKey]: { business, businesses }, [adsKey]: { items:[{ __ref:"a" }] } }, o:organic, a:ad };
+    const crawler = harness({ keyword:"가평글램핑", env:{COLLECTOR_WEB_RUNTIME:"1",SEARCH_MODE:"keyword"},
+      fetchImpl:async()=>{ calls++; return new Response(`window.__APOLLO_STATE__ = ${JSON.stringify(state)};`); } });
+    const result = await crawler.collectNaverMain();
+    const { responseShape } = result.attemptedQueries[0];
+    const { accommodationSearch, adBusinesses } = responseShape.families;
+    assert.equal(calls, 1);
+    assert.equal(result.overall.length, expectedCount || 0);
+    assert.equal(accommodationSearch.selected.businessItems.state, expectedState);
+    assert.equal(accommodationSearch.selected.businessItems.count, expectedCount);
+    assert.equal(accommodationSearch.selected.businessItems.total, Number.isSafeInteger(business.total) ? business.total : null);
+    assert.equal(accommodationSearch.selected.businessesItems.count, businesses ? 1 : null);
+    assert.equal(adBusinesses.selected.directItems.count, 1);
+    assert.doesNotMatch(JSON.stringify(responseShape), /fixture-private|__ref|가평/);
+  }
+});
+
+test("failed keyword search records other list structures without persisting unknown keys or item data", async () => {
+  const query = "가평 글램핑";
+  const listKey = (name, input) => `${name}(${JSON.stringify({ input })})`;
+  const rows = { items: [{ __ref:"fixture-private-reference" }] };
+  const state = { ROOT_QUERY: {
+    [listKey("accommodationSearch", { query, display:20 })]: { business:rows },
+    [listKey("accommodationSearch", { query:"fixture-private-other-query", display:50 })]: { business:{ items:[] } },
+    [listKey("placeList", { query, display:50 })]: { businesses:rows },
+    [listKey("fixture-private-unknown-list-key", { query })]: { businesses:rows },
+    [listKey("adBusinesses", { query, businessType:"accommodation" })]: { items:[] },
+  } };
+  let calls = 0;
+  const crawler = harness({ keyword:"가평글램핑", runMainFailure:true, readdir:async()=>[],
+    env:{COLLECTOR_WEB_RUNTIME:"1",SEARCH_MODE:"keyword"},
+    fetchImpl:async()=>{ calls++; return new Response(`window.__APOLLO_STATE__ = ${JSON.stringify(state)};`); } });
+  await crawler.completion;
+  const json = [...crawler.writes.entries()].find(([file]) => path.basename(file) === "manifest.json")?.[1];
+  const manifest = JSON.parse(json);
+  const [attempt] = manifest.naverAttemptedQueries;
+  const { accommodationSearch, placeList, adBusinesses, otherSameQueryBusinessLists } = attempt.responseShape.families;
+  assert.equal(calls, 1);
+  assert.equal(manifest.collectionFailure.code, "NAVER_SEARCH_RESULT_UNSUPPORTED");
+  assert.equal(attempt.searchKey, false);
+  assert.equal(attempt.adKey, true);
+  assert.equal(accommodationSearch.selected, null);
+  assert.equal(accommodationSearch.keys, 2);
+  assert.equal(accommodationSearch.sameQueryKeys, 1);
+  assert.equal(accommodationSearch.candidates[0].display50, false);
+  assert.equal(accommodationSearch.candidates[0].businessItems.count, 1);
+  assert.equal(accommodationSearch.candidates[1].query, "different");
+  assert.equal(placeList.candidates[0].businessesItems.count, 1);
+  assert.equal(otherSameQueryBusinessLists.candidates[0].businessesItems.count, 1);
+  assert.equal(adBusinesses.selected.directItems.state, "empty");
+  assert.doesNotMatch(json + crawler.logs.join(" "), /fixture-private|__ref/);
 });

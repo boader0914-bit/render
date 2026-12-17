@@ -1170,6 +1170,57 @@ function parseRootKey(key) {
   }
 }
 
+function describeNaverListItems(container) {
+  if (container == null) return { state: "container_absent", count: null };
+  if (typeof container !== "object" || Array.isArray(container)) return { state: "container_invalid", count: null };
+  const total = Number.isSafeInteger(container.total) && container.total >= 0 ? container.total : null;
+  if (!Object.hasOwn(container, "items")) return { state: "items_absent", count: null, total };
+  if (!Array.isArray(container.items)) return { state: "items_invalid", count: null, total };
+  return { state: container.items.length ? "nonempty" : "empty", count: container.items.length, total };
+}
+
+function describeNaverSearchResponse(state, query, searchKey, adKey) {
+  const root = state.ROOT_QUERY;
+  const rootQuery = root == null ? "absent" : typeof root === "object" && !Array.isArray(root) ? "object" : "invalid";
+  const makeFamily = () => ({ keys: 0, sameQueryKeys: 0, selected: null, candidates: [], truncated: false });
+  const families = {
+    accommodationSearch: makeFamily(),
+    placeList: makeFamily(),
+    adBusinesses: makeFamily(),
+    otherSameQueryBusinessLists: makeFamily(),
+  };
+  if (rootQuery !== "object") return { rootQuery, families };
+
+  const knownFamilies = ["accommodationSearch", "placeList", "adBusinesses"];
+  for (const [key, value] of Object.entries(root)) {
+    const known = knownFamilies.find(name => key.startsWith(`${name}(`));
+    if (!known && !Array.isArray(value?.business?.items) && !Array.isArray(value?.businesses?.items)) continue;
+    const input = parseRootKey(key)?.input;
+    const sameQuery = input?.query === query;
+    if (!known && !sameQuery) continue;
+    const family = families[known || "otherSameQueryBusinessLists"];
+    family.keys++;
+    if (sameQuery) family.sameQueryKeys++;
+    const selected = key === searchKey || key === adKey;
+    if (!selected && family.candidates.length >= 12) {
+      family.truncated = true;
+      continue;
+    }
+    // Persist only fixed labels, booleans and counts. Never retain root keys, arguments, item values or references.
+    const shape = {
+      query: sameQuery ? "same" : typeof input?.query === "string" ? "different" : "unavailable",
+      display50: input?.display === 50,
+      openingFilter: key.includes("filterOpening"),
+      businessItems: describeNaverListItems(value?.business),
+      businessesItems: describeNaverListItems(value?.businesses),
+      directItems: describeNaverListItems(value),
+    };
+    if (selected) family.selected = shape;
+    else family.candidates.push(shape);
+  }
+  return { rootQuery, families };
+}
+
 function pickNaverSearchKey(state, query) {
   const keys = Object.keys(state.ROOT_QUERY || {});
   return keys.find((key) => {
@@ -3423,6 +3474,7 @@ async function collectNaverMain() {
       adKey: Boolean(adKey),
       matched: 0,
       filteredOut: 0,
+      responseShape: describeNaverSearchResponse(state, query, searchKey, adKey),
     };
     attemptedQueries.push(attempt);
 
