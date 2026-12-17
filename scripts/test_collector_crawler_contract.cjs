@@ -912,6 +912,58 @@ test("company search reads a placeList response and excludes unrelated companies
   assert.equal(result.attemptedQueries[0].searchType,"placeList"); assert.equal(result.attemptedQueries[0].filteredOut,1);
 });
 
+test("keyword search reads only classified lodging from the matching generic list and keeps provider ranks", async () => {
+  const query = "가평 글램핑";
+  const listKey = (input) => `placeList(${JSON.stringify({ input })})`;
+  const refs = ["cafe", "camp", "duplicate", "retail", "broken", "advertisement", "pension", "badId", "unknown"].map(__ref => ({ __ref }));
+  const state = { ROOT_QUERY: {
+    [listKey({ query, display:50, filterOpening:true })]: { businesses:{ items:[{ __ref:"cafe" }] } },
+    [listKey({ query, display:5 })]: { businesses:{ items:[{ __ref:"camp" }] } },
+    [listKey({ query:"포천 글램핑", display:50 })]: { businesses:{ items:[{ __ref:"camp" }] } },
+    [listKey({ query, display:50, channel:"openingPlace" })]: { businesses:{ items:[{ __ref:"camp" }] } },
+    [listKey({ query, display:50 })]: { businesses:{ items:refs, total:419 } },
+  },
+    cafe:{ id:"100", name:"가평 글램핑 카페", category:"숙박 > 카페" },
+    camp:{ id:"101", name:"가평 야영장", category:"캠핑,야영장", roomImages:"invalid", hasBooking:true },
+    duplicate:{ id:101, name:"가평 야영장 별칭", category:"캠핑장" },
+    retail:{ id:"103", name:"글램핑용품", category:"캠핑,용품점" },
+    advertisement:{ id:"104", name:"가평 광고 캠핑장", category:"캠핑장", isAd:true },
+    pension:{ id:"105", name:"가평 펜션", categoryName:"숙박 > 펜션", roomImages:[null], hasBooking:"false" },
+    badId:{ id:"not-a-place", name:"가평 캠핑장", category:"캠핑장" },
+    unknown:{ id:"106", name:"가평 글램핑" },
+  };
+  let calls = 0;
+  const crawler = harness({ keyword:"가평글램핑", env:{ COLLECTOR_WEB_RUNTIME:"1", SEARCH_MODE:"keyword", DETAIL_RANK_RANGES:"1-1" },
+    fetchImpl:async()=>{ calls++; return new Response(`window.__APOLLO_STATE__ = ${JSON.stringify(state)};`); } });
+  const result = await crawler.collectNaverMain();
+  const [attempt] = result.attemptedQueries;
+  assert.equal(result.total, 419);
+  assert.equal(result.scannedPlaceListRows, 9);
+  assert.deepEqual(Array.from(result.overall, row => [row.place_id, row.overall_rank, row.예약]), [["101",2,"Y"],["105",7,"N"]]);
+  assert.equal(attempt.searchType, "placeList");
+  assert.equal(attempt.matched, 2);
+  assert.equal(attempt.filteredOut, 7);
+  assert.equal(attempt.requestedRankMatches, 0);
+  assert.equal(attempt.responseShape.families.placeList.selected.businessesItems.count, 9);
+  assert.equal((await crawler.enrichNaverRowsWithBookingAvailability(result.overall)).collected, 0);
+  assert.equal(calls, 1);
+});
+
+test("keyword search keeps the dedicated accommodation list even when the generic list has lodging", async () => {
+  const query = "가평 글램핑";
+  const input = JSON.stringify({ input:{ query, display:50 } });
+  const state = { ROOT_QUERY: {
+    [`placeList(${input})`]: { businesses:{ items:[{ __ref:"camp" }], total:1 } },
+    [`accommodationSearch(${input})`]: { business:{ items:[], total:0 } },
+  }, camp:{ id:"101", name:"가평 캠핑장", category:"캠핑장" } };
+  const crawler = harness({ keyword:"가평글램핑", env:{ COLLECTOR_WEB_RUNTIME:"1", SEARCH_MODE:"keyword" },
+    fetchImpl:async()=>new Response(`window.__APOLLO_STATE__ = ${JSON.stringify(state)};`) });
+  const result = await crawler.collectNaverMain();
+  assert.equal(result.attemptedQueries[0].searchType, "accommodationSearch");
+  assert.equal(result.total, 0);
+  assert.equal(result.overall.length, 0);
+});
+
 test("actual first-search failures retain safe codes, stage, HTTP status and region without raw bodies", async () => {
   for (const [body,status,code] of [
     ["private-response-body",200,"NAVER_SEARCH_STATE_MISSING"],
@@ -982,7 +1034,10 @@ test("failed keyword search records other list structures without persisting unk
   const { accommodationSearch, placeList, adBusinesses, otherSameQueryBusinessLists } = attempt.responseShape.families;
   assert.equal(calls, 1);
   assert.equal(manifest.collectionFailure.code, "NAVER_SEARCH_RESULT_UNSUPPORTED");
-  assert.equal(attempt.searchKey, false);
+  assert.equal(attempt.searchKey, true);
+  assert.equal(attempt.searchType, "placeList");
+  assert.equal(attempt.matched, 0);
+  assert.equal(attempt.filteredOut, 1);
   assert.equal(attempt.adKey, true);
   assert.equal(accommodationSearch.selected, null);
   assert.equal(accommodationSearch.keys, 2);
@@ -990,7 +1045,7 @@ test("failed keyword search records other list structures without persisting unk
   assert.equal(accommodationSearch.candidates[0].display50, false);
   assert.equal(accommodationSearch.candidates[0].businessItems.count, 1);
   assert.equal(accommodationSearch.candidates[1].query, "different");
-  assert.equal(placeList.candidates[0].businessesItems.count, 1);
+  assert.equal(placeList.selected.businessesItems.count, 1);
   assert.equal(otherSameQueryBusinessLists.candidates[0].businessesItems.count, 1);
   assert.equal(adBusinesses.selected.directItems.state, "empty");
   assert.doesNotMatch(json + crawler.logs.join(" "), /fixture-private|__ref/);

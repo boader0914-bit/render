@@ -1231,12 +1231,15 @@ function pickNaverSearchKey(state, query) {
   });
 }
 
-function pickNaverPlaceListKey(state, query) {
-  const keys = Object.keys(state.ROOT_QUERY || {});
+function pickNaverPlaceListKey(state, query, lodgingFallback = false) {
+  const root = state.ROOT_QUERY || {};
+  const keys = Object.keys(root);
   return keys.find((key) => {
     if (!key.startsWith("placeList(")) return false;
-    const parsed = parseRootKey(key);
-    return parsed?.input?.query === query && parsed?.input?.display === 50;
+    const input = parseRootKey(key)?.input;
+    if (input?.query !== query || input?.display !== 50) return false;
+    return !lodgingFallback || (!key.includes("filterOpening") && !key.includes('"openingPlace"') &&
+      Array.isArray(root[key]?.businesses?.items));
   });
 }
 
@@ -1434,6 +1437,29 @@ function mapNaverItem(state, item, extras = {}) {
     }), bookingEvidence),
     url: placeUrl,
   };
+}
+
+const NAVER_LODGING_CATEGORY = /^(?:숙박(?:업|시설)?|숙소|글램핑(?:장)?|(?:오토)?캠핑장|(?:일반|자동차)?야영장|카라반(?:캠핑장)?|캐러밴|(?:관광)?펜션|풀빌라(?:펜션)?|(?:관광|비즈니스|부티크|가족)?호텔|리조트|콘도(?:미니엄)?|모텔|여관|여인숙|(?:농어촌)?민박|게스트하우스|호스텔|(?:한옥)?스테이|한옥숙박|생활숙박시설)$/u;
+
+function mapNaverLodgingPlaceList(state, refs, query) {
+  const placeIds = new Set();
+  const rows = [];
+  for (const [index, ref] of refs.entries()) {
+    const item = typeof ref?.__ref === "string" ? state[ref.__ref] : ref;
+    if (!item || typeof item.name !== "string" || !item.name.trim() || item.adId || item.isAd === true || item.isAdvertisement === true) continue;
+    const id = String(item.id ?? "");
+    if (!/^[1-9]\d{0,19}$/.test(id) || placeIds.has(id)) continue;
+    // The leaf category is explicit provider evidence. A lodging word in the business name or a parent category is insufficient.
+    const category = [item.category, item.categoryName].find(value => typeof value === "string" && value.trim()) || "";
+    const leafCategory = category.split(/[>,/·]/u).at(-1).replace(/\s/gu, "");
+    if (!NAVER_LODGING_CATEGORY.test(leafCategory)) continue;
+    const roomImages = Array.isArray(item.roomImages) ? item.roomImages.filter(room => typeof room?.__ref === "string") : [];
+    rows.push(mapNaverItem(state, { ...item, id, category, roomImages, hasBooking: item.hasBooking === true }, {
+      query, overall_rank: index + 1, 구분: "비광고",
+    }));
+    placeIds.add(id);
+  }
+  return rows;
 }
 
 async function getNaverState(query) {
@@ -3463,9 +3489,10 @@ async function collectNaverMain() {
     const { state, status, url } = response;
     lastStatus = status;
     lastUrl = url;
-    const searchKey = pickNaverSearchKey(state, query) || (province.isCompany ? pickNaverPlaceListKey(state, query) : "");
+    const searchKey = pickNaverSearchKey(state, query) || pickNaverPlaceListKey(state, query, !province.isCompany);
     const adKey = pickNaverAdKey(state, query, province.isCompany ? ["accommodation", "place"] : ["accommodation"]);
     const isPlaceList = Boolean(searchKey && searchKey.startsWith("placeList("));
+    const keywordPlaceList = isPlaceList && !province.isCompany;
     const attempt = {
       query,
       status,
@@ -3488,7 +3515,7 @@ async function collectNaverMain() {
       : [];
     const adRefs = adKey ? state.ROOT_QUERY[adKey].items || [] : [];
 
-    let overall = overallRefs.map((ref, index) => {
+    let overall = keywordPlaceList ? mapNaverLodgingPlaceList(state, overallRefs, query) : overallRefs.map((ref, index) => {
       const item = state[ref.__ref];
       return mapNaverItem(state, item, {
         query,
@@ -3496,6 +3523,13 @@ async function collectNaverMain() {
         구분: "비광고",
       });
     });
+
+    if (keywordPlaceList) {
+      attempt.matched = overall.length;
+      attempt.filteredOut = overallRefs.length - overall.length;
+      attempt.requestedRankMatches = overall.filter(row => rankInRanges(row.overall_rank, DETAIL_RANK_RANGES)).length;
+      if (!overall.length) continue;
+    }
 
     let ads = adRefs.map((ref, index) => {
       const item = state[ref.__ref];
@@ -3517,10 +3551,13 @@ async function collectNaverMain() {
       if (!attempt.matched) continue;
     }
 
+    const placeListTotal = searchResult?.businesses?.total;
     return {
       status,
       url,
-      total: searchResult ? (isPlaceList ? searchResult.businesses?.total || 0 : searchResult.business?.total || 0) : 0,
+      total: keywordPlaceList ? (Number.isSafeInteger(placeListTotal) && placeListTotal >= 0 ? placeListTotal : null)
+        : (searchResult ? (isPlaceList ? placeListTotal || 0 : searchResult.business?.total || 0) : 0),
+      scannedPlaceListRows: keywordPlaceList ? overallRefs.length : null,
       adTotal: adKey ? state.ROOT_QUERY[adKey].total : 0,
       overall,
       ads,
@@ -4750,7 +4787,9 @@ async function main() {
     { 항목: "조건", 값: bookingConditionText },
     { 항목: "상세 분석 순위", 값: COLLECTION_MODE === "fast" ? "빠른 순위 모드: 상세 분석 생략" : `${DETAIL_RANK_RANGE_LABEL}위` },
     { 항목: "예약재고 기간", 값: BOOKING_RANGE_DAYS > 1 ? `${BOOKING_RANGE_DAYS}일 테스트, 상세 대상 중 최대 ${BOOKING_RANGE_PLACE_LIMIT}개 업체 날짜별 상세` : "1일 기준" },
-    { 항목: "네이버 전체", 값: `${naver.total}건 중 ${naver.overall.length}건 확인 · 요청 범위 ${DETAIL_RANK_RANGE_LABEL}위` },
+    { 항목: "네이버 전체", 값: naver.scannedPlaceListRows == null
+      ? `${naver.total}건 중 ${naver.overall.length}건 확인 · 요청 범위 ${DETAIL_RANK_RANGE_LABEL}위`
+      : `일반 검색 전체 ${naver.total == null ? "미확인" : `${naver.total}건`} · 목록 ${naver.scannedPlaceListRows}건 중 숙박 ${naver.overall.length}건 확인 · 요청 범위 ${DETAIL_RANK_RANGE_LABEL}위` },
     { 항목: "네이버 광고", 값: `${naver.adTotal}건 수집` },
     { 항목: "네이버 지역별", 값: `${regional.rows.length}건 수집 (${regions.length}개 지역, 지역별 최대 ${REGIONAL_LIMIT}개)` },
     { 항목: "네이버 OTA 노출 관측", 값: `상세 범위 ${naverOtaObservation.detailRankRanges} / ${naverOtaObservation.collected}개 확인 / 외부 링크 ${naverOtaObservation.observed}건 / 파트너 신호 ${naverOtaObservation.partnerObserved}건 / 미확인 ${naverOtaObservation.notObserved}건 / 차단·오류 ${naverOtaObservation.blocked + naverOtaObservation.failed}건` },
@@ -4833,7 +4872,9 @@ async function main() {
 
 ## 네이버
 - 상태: 성공
-- 전체 순위: 요청 ${DETAIL_RANK_RANGE_LABEL}위 · 네이버 제공 목록 ${naver.overall.length}건 확인 (전체 ${naver.total}건)
+- 전체 순위: 요청 ${DETAIL_RANK_RANGE_LABEL}위 · ${naver.scannedPlaceListRows == null
+    ? `네이버 제공 목록 ${naver.overall.length}건 확인 (전체 ${naver.total}건)`
+    : `일반 검색 전체 ${naver.total == null ? "미확인" : `${naver.total}건`} · 목록 ${naver.scannedPlaceListRows}건 중 숙박 ${naver.overall.length}건 확인`}
 - 광고 집행 순위: ${naver.adTotal}건 수집
 - 지역별 키워드: ${regions.length}개 지역, 지역별 최대 ${REGIONAL_LIMIT}개 = ${regional.rows.length}건 수집
 - 5건 미만 지역: ${underfilledRegions || "없음"}
