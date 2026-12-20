@@ -84,6 +84,9 @@ function createHistoryObservationIndex({ file, indexFile, checkpoint = async () 
         const before = await fileSystem.lstat(indexFile, { bigint: true });
         if (!before.isFile() || before.isSymbolicLink() || !sameFile(before, existing)) throw fault("HISTORY_OBSERVATION_INDEX_INTEGRITY_CHANGED");
         const input = { indexFile, expectedSignature: signature(before), busyTimeoutMs: Math.max(0, Math.min(5000, Number(busyTimeoutMs) || 0)),
+          // Reviewed rebind runs before startup readers. Keep the same full
+          // integrity check and allow a cold production disk to finish it.
+          ...(existingOnly ? { timeoutMs: 120000 } : {}),
           synchronousCheck: () => db.prepare("PRAGMA quick_check").get() };
         // Loading a fresh worker is a web-host capability. The private guarded
         // source-copy factory explicitly injects the same synchronous full
