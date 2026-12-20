@@ -425,7 +425,14 @@ const sampleAudit = {version:1, query:"경남글램핑", mainCount:2, organicCou
   entries:[{position:1,name:"<img>",isAd:true,exclusion:"ad"},{position:2,name:"숙소",alsoAdvertised:true,organicRank:1}]};
 assert.doesNotMatch(context.searchAuditHtml(sampleAudit),/<img>/);
 assert.match(context.searchAuditHtml(sampleAudit),/숙소\(광고\)/);
+const reviewedAudit = {...sampleAudit,review:{total:2,rangeLabel:"1-10",candidates:2,confirmed:1,unknown:1,unavailable:0},
+  entries:[{position:1,name:"캠핑장",category:"캠핑",reviewRank:1,candidate:true,bookingEvidence:"unknown",exclusion:"category_unmatched"},
+  {...sampleAudit.entries[1],reviewRank:2,candidate:true,bookingEvidence:"confirmed"}]};
+const reviewedHtml = context.searchAuditHtml(reviewedAudit);
+assert.match(reviewedHtml,/현재 기준 일반 2곳 .*당시 채택 1곳/);
+assert.match(reviewedHtml,/후보 · 미확인.*숙박 분류 기준 미일치.*숙소\(광고\).*후보 · 확인/);
 context.isAdminRole=()=>false;
+assert.equal(context.searchAuditHtml(reviewedAudit),"");
 assert.equal(context.searchAuditHtml(sampleAudit),"");
 context.isAdminRole=()=>true;
 vm.runInContext(source.match(/^function renderCompanies\([^]*?^}/m)[0],context);

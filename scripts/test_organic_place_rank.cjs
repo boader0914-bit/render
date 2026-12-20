@@ -32,4 +32,24 @@ const current = {...legacy,naverRankBasis:"organic-lodging-v1"};
 assert.equal(summarize([],ads,[],{},current).items.length,0);
 assert.equal(summarize(rows,ads,[],{},current).items[0].organicRank,3);
 assert.equal(JSON.stringify(rows),before);
+const { categoryExclusion, reviewSavedPlaces } = require("./lib/naver_lodging_rank.cjs");
+for (const category of ["캠핑", "숙박 > 캠핑", "기타숙박업", "기타 숙박업", "펜션"]) assert.equal(categoryExclusion(category), null);
+for (const category of ["캠핑용품", "캠핑 > 매장", "기타숙박업협회", "캠핑카대여"]) assert.equal(categoryExclusion(category), "category_unmatched");
+const base = {source:"main", name:"샘플", category:"캠핑", isAd:false, placeId:"101", exclusion:"category_unmatched"};
+const archive = {list:"placeList", mainCount:7, entries:[
+  {...base, source:"ads", position:1, isAd:true, exclusion:"ad"},
+  {...base, position:1}, {...base, position:2},
+  {...base, position:3, placeId:"102", category:"기타숙박업"},
+  {...base, position:4, placeId:"103", category:"펜션", organicRank:1, exclusion:null},
+  {...base, position:5, placeId:"104", category:"캠핑용품"},
+  {...base, position:6, placeId:"105", isAd:true, exclusion:"ad"},
+  {...base, position:7, placeId:null, exclusion:"invalid_id"}
+]};
+const original = JSON.stringify(archive);
+const result = reviewSavedPlaces(archive, [{place_id:"103",예약:"Y"}], [{from:1,to:3}], "1-3");
+assert.equal(JSON.stringify(archive),original);
+assert.equal(result.entries[1].reviewAd,true);
+assert.deepEqual(result.entries.filter(e=>e.candidate).map(e=>[e.reviewRank,e.placeId]),[[1,"101"],[2,"102"],[3,"103"]]);
+assert.deepEqual(result.review,{total:3, candidates:3, confirmed:1, unavailable:0, unknown:2, rangeLabel:"1-3"});
+assert.equal(reviewSavedPlaces({...archive, mainCount:8},[],[]).review,undefined);
 module.exports = summarize;

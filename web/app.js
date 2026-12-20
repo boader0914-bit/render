@@ -6957,7 +6957,9 @@ function renderPlaceRankReplayNotice() {
     els.placeRankReplayNotice.innerHTML = "";
     return;
   }
-  const range = run.detailRankRanges ? `${run.detailRankRanges}위` : "전체 저장 순위";
+  const listOnly = run.collectionMode === "fast" || /^(none|skip|없음)$/i.test(run.detailRankRanges);
+  const range = listOnly ? "목록 전용" : run.detailRankRanges ? `${run.detailRankRanges}위` : "전체 저장 순위";
+  const review = state.data?.ranking?.searchAudit?.review;
   const basis = state.data?.ranking?.rankBasis;
   let explanation = "이 회차에 저장된 네이버 플레이스 노출 순서입니다.";
   if (basis) {
@@ -6972,7 +6974,7 @@ function renderPlaceRankReplayNotice() {
     <div>
       <span>STORED PLACE ORDER</span>
       <strong>플레이스 순서 다시 보기</strong>
-      <small>${escapeHtml([run.keyword || run.label || "수집 결과", compactDateTime(run.updatedAt || run.collectedAt || ""), range, `${fmtNumber(items.length)}개`].filter(Boolean).join(" · "))}</small>
+      <small>${escapeHtml([run.keyword || run.label || "수집 결과", compactDateTime(run.updatedAt || run.collectedAt || ""), range, review ? `당시 채택 ${fmtNumber(items.length)}곳` : `${fmtNumber(items.length)}개`].filter(Boolean).join(" · "))}</small>
     </div>
     <p>${escapeHtml(explanation)}</p>
     <button type="button" data-open-collection-archive>보관함</button>
@@ -7097,13 +7099,32 @@ function searchAuditHtml(audit) {
   const reasons = { ad:"광고", duplicate:"동일 ID 중복", missing_item:"항목 판독 불가",
     missing_name:"업체명 없음", invalid_id:"ID 없음 또는 형식 오류", missing_category:"업종 정보 없음",
     category_unmatched:"숙박 분류 기준 미일치" };
+  const review = audit.review;
   const lines = audit.entries.map(row => {
-    const ad = row.isAd === true ? "광고" : row.isAd == null ? "미확인" : row.alsoAdvertised ? "광고에도 노출" : "표식 없음";
+    const alsoAd = row.reviewAd || row.alsoAdvertised;
+    const ad = row.isAd === true ? "광고" : row.isAd == null ? "미확인" : alsoAd ? "광고에도 노출" : "표식 없음";
     const reason = row.organicRank ? "일반 " + row.organicRank + "위" : reasons[row.exclusion] || "확인 필요";
     const fields = [(row.source === "ads" ? "광고 " : "목록 ") + row.position,
-      (row.name || "미확인") + (row.alsoAdvertised ? "(광고)" : ""), row.placeId || "—", row.category || "—", ad, reason];
+      (row.name || "미확인") + (alsoAd ? "(광고)" : ""), row.placeId || "—", row.category || "—", ad, reason];
+    if (review) {
+      const current = row.reviewRank ? row.reviewRank + "위" : reasons[row.reviewExclusion || row.exclusion] || "확인 필요";
+      const flag = row.bookingEvidence === "confirmed" ? "확인" : row.bookingEvidence === "unavailable" ? "표시 없음" : "미확인";
+      fields.splice(0, 6, current, fields[1], fields[3], row.candidate ? "후보 · " + flag : row.reviewRank ? "범위 밖" : "제외",
+        ad, fields[0], reason, fields[2]);
+    }
     return "<tr>" + fields.map(field => "<td>" + escapeHtml(String(field)) + "</td>").join("") + "</tr>";
   }).join("");
+  if (review) {
+    const counts = review.rangeLabel && review.rangeLabel !== "없음"
+      ? `일반 ${escapeHtml(review.rangeLabel)}위 상세 후보 ${fmtNumber(review.candidates)}곳 · 예약 표시 확인 ${fmtNumber(review.confirmed)}곳 / 표시 없음 ${fmtNumber(review.unavailable)}곳 / 미확인 ${fmtNumber(review.unknown)}곳`
+      : "상세 범위 미지정";
+    return `<details class="search-audit rank-review" ${review.total !== audit.organicCount ? "open" : ""}>
+      <summary>${escapeHtml(audit.query)} · 현재 기준 일반 ${fmtNumber(review.total)}곳 / 응답 ${fmtNumber(audit.mainCount)}건 · 당시 채택 ${fmtNumber(audit.organicCount)}곳</summary>
+      <p><strong>${counts}</strong><br>저장된 목록을 현재 업종 기준으로 다시 분류했습니다. 예약 표시는 상세 수집 성공 여부와 다릅니다. 아래 업체 카드는 저장 당시 기준입니다.</p>
+      <div tabindex="0" role="region" aria-label="저장 목록의 현재 일반 순위와 당시 판정"><table>
+      <thead><tr><th>일반 순위</th><th>업체명</th><th>업종</th><th>상세 후보 · 예약 표시</th><th>광고 표시</th><th>원래 위치</th><th>당시 판정</th><th>플레이스 ID</th></tr></thead>
+      <tbody>${lines}</tbody></table></div></details>`;
+  }
   return `<details class="search-audit">
     <summary>전체 검색 목록과 제외 사유 · ${escapeHtml(audit.query)} · 응답 ${fmtNumber(audit.mainCount)}건 중 일반 ${fmtNumber(audit.organicCount)}건, 제외 ${fmtNumber(audit.excludedCount)}건</summary>
     <p>한 번의 검색에서 받은 목록입니다. 별도 광고 목록 ${fmtNumber(audit.adListCount)}건은 일반 순위에서 제외합니다. 광고 표식이 없는 항목도 실제 광고 여부는 다를 수 있습니다.</p>
@@ -7119,6 +7140,8 @@ function renderCompanies() {
   const b2bRankBrief = !isAdminRole() ? renderB2BRankBrief(b2bRankBoardModel(items)) : "";
   els.rankCount.textContent = !isAdminRole()
     ? `${fmtNumber(items.length)}곳 경쟁업체`
+    : ranking.searchAudit?.review
+      ? `저장 당시 ${fmtNumber(items.length)}곳 · 현재 기준 ${fmtNumber(ranking.searchAudit.review.total)}곳`
     : ranking.total
       ? `${fmtNumber(items.length)} 순위 · 수량 수집 ${fmtNumber(ranking.inventoryLinkedCount || analysisItems.length)}`
       : `${fmtNumber(items.length)} 업체`;

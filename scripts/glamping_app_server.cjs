@@ -44,6 +44,7 @@ const { createRuntimeResponsiveness } = require("./lib/runtime_responsiveness.cj
 const { installApplicationShutdown } = require("./lib/application_shutdown.cjs");
 const { readPreparedConversionAdmission } = require("./lib/keyword_monthly_maintenance.cjs");
 const { createPrivateStaticAssets } = require("./lib/private_static_assets.cjs");
+const { reviewSavedPlaces } = require("./lib/naver_lodging_rank.cjs");
 const { createPrivateDocumentDiagnostics } = require("./lib/private_document_diagnostics.cjs");
 const { createCompanyIntegratedCatalog, createCompanyIntegratedCatalogRevision, createRevisionCheckedCompanyCatalog } = require("./lib/company_integrated_catalog.cjs");
 const { createCompanyIntegratedTargets } = require("./lib/company_integrated_targets.cjs");
@@ -18707,7 +18708,9 @@ async function loadRun(runId, options = {}) {
   });
   const ranking = summarizeRankingRows(overallRows, adRows, regionalRows, availability, manifest);
   if (options.includeSearchAudit && manifest?.naverSearchAudit?.version === 1) {
-    ranking.searchAudit = manifest.naverSearchAudit;
+    // List-only runs have no detail range. Preview the first ten without requesting inventory.
+    const ranges = parseRankRanges(manifest.collectionMode === "fast" ? "1-10" : manifest.detailRankRanges, "");
+    ranking.searchAudit = reviewSavedPlaces(manifest.naverSearchAudit, overallRows, ranges, rankRangeLabel(ranges));
   }
   const demandStructure = buildDemandStructure({
     manifest,

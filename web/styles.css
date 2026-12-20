@@ -43884,6 +43884,9 @@ html[data-theme-resolved] :is(body.role-admin, body.role-b2b) .app-header h1 {
 .search-audit table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
 .search-audit :is(th, td) { padding: 9px 12px; white-space: nowrap; border-bottom: 1px solid #839aa936; }
 .search-audit td:nth-child(2) { min-width: 12em; max-width: 24em; white-space: normal; overflow-wrap:anywhere; }
+.search-audit.rank-review :is(th, td) { padding: 8px; }
+.search-audit.rank-review tbody td:first-child { font-weight: 700; font-variant-numeric: tabular-nums; }
+.search-audit.rank-review tbody td:nth-child(7) { white-space: normal; min-width: 7em; }
 
 .place-rank-replay-notice {
   display: grid;
