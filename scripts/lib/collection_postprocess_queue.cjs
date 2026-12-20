@@ -14,6 +14,7 @@ const TERMINAL = new Set(["complete", "failed"]);
 const MAX_CONTEXT_BYTES = 64 * 1024;
 const MAX_RECORD_BYTES = MAX_CONTEXT_BYTES + 16 * 1024;
 const MAX_STATE_BYTES = 2 * 1024 * 1024;
+const REPLAY_ERROR = "HISTORY_OBSERVATION_INDEX_WRITE_FAILED";
 const clone = value => JSON.parse(JSON.stringify(value));
 const fault = code => Object.assign(new Error(code), { code, statusCode: 503 });
 const safeCode = error => /^[A-Z][A-Z0-9_]{1,99}$/.test(error?.code || "") ? error.code : "COLLECTION_POSTPROCESS_FAILED";
@@ -73,7 +74,8 @@ function createCollectionPostprocessQueue(options = {}) {
   const maxRetained = bounded(options.maxRetained, 128, 0, 1024);
   const maxPending = bounded(options.maxPending, 256, 1, 1024);
   const directory = path.resolve(dataDir, "collection_postprocess"), records = path.join(directory, "runs"),
-    pendingDirectory = path.join(directory, "pending"), stateFile = path.join(directory, "queue.json");
+    pendingDirectory = path.join(directory, "pending"), replayDirectory = path.join(directory, "replays"),
+    stateFile = path.join(directory, "queue.json");
   let state = { version: VERSION, sequence: 0, jobs: {} }, initPromise, initialized = false, serial = Promise.resolve(), workerPromise = null;
   let timer = null, started = false, closed = false, storeError = null, activeRunId = null, controller = null;
   const timestamp = () => {
@@ -85,6 +87,16 @@ function createCollectionPostprocessQueue(options = {}) {
   const fileFor = runId => path.join(records, digest(runId) + ".json");
   const pendingFor = runId => path.join(pendingDirectory, digest(runId) + ".json");
   const assertHealthy = () => { if (storeError) throw fault(storeError); };
+  async function syncDirectory(directoryPath) {
+    let handle;
+    try {
+      handle = await fileSystem.open(directoryPath, "r");
+      await handle.sync();
+    } catch (error) {
+      if (process.platform !== "win32" || !["EISDIR", "EPERM", "EACCES", "EINVAL"].includes(error.code)) throw error;
+    } finally { if (handle) await handle.close(); }
+  }
+
   async function atomicJson(filename, value) {
     const temporary = filename + "." + crypto.randomUUID() + ".tmp";
     let handle;
@@ -93,33 +105,72 @@ function createCollectionPostprocessQueue(options = {}) {
       handle = await fileSystem.open(temporary, "wx", 0o600);
       await handle.writeFile(JSON.stringify(value)); await handle.sync(); await handle.close(); handle = null;
       await fileSystem.rename(temporary, filename);
-      try {
-        handle = await fileSystem.open(path.dirname(filename), "r");
-        await handle.sync(); await handle.close(); handle = null;
-      } catch (error) {
-        if (process.platform !== "win32" || !["EISDIR", "EPERM", "EACCES", "EINVAL"].includes(error.code)) throw error;
-        if (handle) await handle.close().catch(() => {}); handle = null;
-      }
+      await syncDirectory(path.dirname(filename));
     } catch { throw fault("COLLECTION_POSTPROCESS_STORE_WRITE_FAILED"); }
     finally {
       if (handle) await handle.close().catch(() => {});
       await fileSystem.unlink(temporary).catch(() => {});
     }
   }
-  async function readJson(filename, limit) {
+  async function readBytes(filename, limit) {
     try {
       const before = await fileSystem.lstat(filename, { bigint: true });
       if (!before.isFile() || before.isSymbolicLink() || before.size > BigInt(limit)) throw fault("COLLECTION_POSTPROCESS_STATE_INVALID");
       const bytes = await fileSystem.readFile(filename);
       const after = await fileSystem.lstat(filename, { bigint: true });
       if (!["size", "mtimeNs", "ctimeNs", "ino", "dev"].every(key => before[key] === after[key])) throw fault("COLLECTION_POSTPROCESS_STATE_CHANGED");
-      return JSON.parse(bytes);
+      return bytes;
     } catch (error) {
       if (error.code === "ENOENT") return null;
       if (/^COLLECTION_POSTPROCESS_/.test(error.code || "")) throw error;
       throw fault("COLLECTION_POSTPROCESS_STATE_INVALID");
     }
   }
+  function parseRecord(bytes) {
+    if (!bytes) return null;
+    try { return JSON.parse(bytes); }
+    catch { throw fault("COLLECTION_POSTPROCESS_STATE_INVALID"); }
+  }
+  async function readJson(filename, limit) {
+    return parseRecord(await readBytes(filename, limit));
+  }
+
+  async function preserveReplayReceipt(runId, bytes) {
+    const filename = path.join(replayDirectory, digest(runId) + ".failed.json");
+    const temporary = filename + "." + crypto.randomUUID() + ".tmp";
+    let handle;
+    try {
+      await fileSystem.mkdir(replayDirectory, { recursive: true, mode: 0o700 });
+      const auditDirectory = await fileSystem.lstat(replayDirectory);
+      if (!auditDirectory.isDirectory() || auditDirectory.isSymbolicLink()) throw fault("COLLECTION_POSTPROCESS_REPLAY_AUDIT_CONFLICT");
+      await syncDirectory(directory);
+      const existing = await readBytes(filename, MAX_RECORD_BYTES);
+      if (existing) {
+        if (!existing.equals(bytes)) throw fault("COLLECTION_POSTPROCESS_REPLAY_AUDIT_CONFLICT");
+        await syncDirectory(replayDirectory);
+        return;
+      }
+      handle = await fileSystem.open(temporary, "wx", 0o600);
+      await handle.writeFile(bytes);
+      await handle.sync();
+      await handle.close(); handle = null;
+      // Publish the complete original bytes without replacing a prior audit.
+      try { await fileSystem.link(temporary, filename); }
+      catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        const published = await readBytes(filename, MAX_RECORD_BYTES);
+        if (!published?.equals(bytes)) throw fault("COLLECTION_POSTPROCESS_REPLAY_AUDIT_CONFLICT");
+      }
+      await syncDirectory(replayDirectory);
+    } catch (error) {
+      if (error.code?.startsWith("COLLECTION_POSTPROCESS_")) throw error;
+      throw fault("COLLECTION_POSTPROCESS_REPLAY_AUDIT_WRITE_FAILED");
+    } finally {
+      if (handle) await handle.close().catch(() => {});
+      await fileSystem.unlink(temporary).catch(() => {});
+    }
+  }
+
   function validateRecord(job, runId) {
     if (!job) return null;
     if (job.version !== VERSION || job.runId !== runId || !STATES.has(job.status)
@@ -252,6 +303,42 @@ function createCollectionPostprocessQueue(options = {}) {
       return commit({ ...job, status: "queued", releasedAt: stamp, updatedAt: stamp, nextAttemptAt: stamp });
     });
   }
+  async function replayFailed(runId, { expectedReceiptSha256, context } = {}) {
+    if (!validRunId(runId) || typeof expectedReceiptSha256 !== "string" || !SOURCE_MANIFEST_SHA.test(expectedReceiptSha256)) {
+      throw fault("COLLECTION_POSTPROCESS_REPLAY_INPUT_INVALID");
+    }
+    const safeContext = contextCopy(context);
+    if (typeof safeContext.manifestSha256 !== "string" || !SOURCE_MANIFEST_SHA.test(safeContext.manifestSha256)) {
+      throw fault("COLLECTION_POSTPROCESS_REPLAY_INPUT_INVALID");
+    }
+    return locked(async () => {
+      const bytes = await readBytes(fileFor(runId), MAX_RECORD_BYTES);
+      if (!bytes || digest(bytes) !== expectedReceiptSha256) throw fault("COLLECTION_POSTPROCESS_REPLAY_RECEIPT_MISMATCH");
+      const original = validateRecord(parseRecord(bytes), runId);
+      if (!original || original.status !== "failed" || original.lastErrorCode !== REPLAY_ERROR
+        || original.attempts !== 3 || original.maxAttempts !== 3 || !validTime(original.finishedAt) || original.nextAttemptAt !== null) {
+        throw fault("COLLECTION_POSTPROCESS_REPLAY_NOT_ELIGIBLE");
+      }
+      if ((original.scheduleOccurrenceId ?? null) !== (safeContext.scheduleOccurrenceId ?? null)) {
+        throw fault("COLLECTION_POSTPROCESS_REPLAY_SCOPE_MISMATCH");
+      }
+      await initialize(); assertHealthy();
+      if (closed) throw fault("COLLECTION_POSTPROCESS_CLOSED");
+      if (activeRunId || Object.values(state.jobs).some(job => !TERMINAL.has(job.status))) {
+        throw fault("COLLECTION_POSTPROCESS_REPLAY_BUSY");
+      }
+      const stableBytes = await readBytes(fileFor(runId), MAX_RECORD_BYTES);
+      if (!stableBytes?.equals(bytes)) throw fault("COLLECTION_POSTPROCESS_REPLAY_RECEIPT_MISMATCH");
+      const stamp = timestamp();
+      const next = { ...original, status: "queued", reason: "reviewed_observation_index_replay", context: safeContext,
+        maxAttempts: original.maxAttempts + 1, updatedAt: stamp, releasedAt: stamp, startedAt: null, finishedAt: null,
+        nextAttemptAt: stamp, recoveredAt: stamp, lastErrorCode: null, admissionErrorCode: null, admissionDeferrals: 0,
+        timings: null, lastSuccess: null, result: null };
+      await preserveReplayReceipt(runId, bytes);
+      return commit(next);
+    });
+  }
+
   async function doRunOnce() {
     await initialize(); assertHealthy();
     if (closed) return null;
@@ -358,7 +445,7 @@ function createCollectionPostprocessQueue(options = {}) {
     if (workerPromise) await workerPromise.catch(() => {});
     await serial;
   }
-  return { enqueue, release, runOnce, start, close, get, status, peekMonitor, held, stateFile };
+  return { enqueue, release, replayFailed, runOnce, start, close, get, status, peekMonitor, held, stateFile };
 }
 
 module.exports = { createCollectionPostprocessQueue };

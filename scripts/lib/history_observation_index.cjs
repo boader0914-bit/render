@@ -5,6 +5,7 @@
 // have different duplicate-ID, BOM, date and company-identity contracts.
 const fs = require("node:fs/promises"), native = require("node:fs"), path = require("node:path"), crypto = require("node:crypto");
 const { DatabaseSync } = require("node:sqlite");
+const { pathToFileURL } = require("node:url");
 const { getAnalyticalPhaseDiagnostics } = require("./analytical_phase_runtime.cjs");
 const VERSION = "history-observation-index-v1";
 const EMPTY_CHAIN = crypto.createHash("sha256").update(VERSION).digest("hex");
@@ -15,6 +16,7 @@ const token = value => String(value || "").normalize("NFKC").replace(/\s+/g, "")
 const object = value => value && typeof value === "object" && !Array.isArray(value);
 const monthValid = value => /^\d{4}-(0[1-9]|1[0-2])$/.test(value || "");
 const signature = stat => `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}:${stat.dev}`;
+const sameFile = (left, right) => left.dev === right.dev && left.ino === right.ino;
 function sourceOf(stat) {
   const size = Number(stat.size);
   if (!Number.isSafeInteger(size) || size < 0) throw fault("HISTORY_OBSERVATION_SOURCE_TOO_LARGE");
@@ -43,7 +45,7 @@ function createHistoryObservationIndex({ file, indexFile, checkpoint = async () 
   if (integrityCheck !== null && typeof integrityCheck !== "function" || fileSystem !== fs && integrityCheck === null) throw new TypeError("Custom index filesystems require an explicit full integrity checker");
   if (monthsQuery !== null && typeof monthsQuery !== "function" || fileSystem !== fs && monthsQuery === null) throw new TypeError("Custom index filesystems require an explicit month query capability");
   file = path.resolve(file); indexFile = path.resolve(indexFile);
-  let db = null, closed = false, serial = Promise.resolve(), last = null;
+  let db = null, dbIdentity = null, closed = false, serial = Promise.resolve(), last = null;
   // Private source-copy readers keep their injected synchronous capability;
   // only the real host writes this small rebuildable selector beside its index.
   const monthsCache = monthsQuery === null && fileSystem === fs
@@ -62,19 +64,25 @@ function createHistoryObservationIndex({ file, indexFile, checkpoint = async () 
     } catch (error) { if (error.code === "ENOENT") return null; throw error?.code?.startsWith("HISTORY_OBSERVATION_") ? error : fault("HISTORY_OBSERVATION_SOURCE_UNAVAILABLE", error); }
   }
   const sameSource = (a, b) => a?.signature === b?.signature && Boolean(a) === Boolean(b);
-  async function connect() {
+  async function connect({ existingOnly = false } = {}) {
     if (db) return;
-    await fileSystem.mkdir(path.dirname(indexFile), { recursive: true });
+    if (!existingOnly) await fileSystem.mkdir(path.dirname(indexFile), { recursive: true });
     let existing = null;
     try { existing = await fileSystem.lstat(indexFile, { bigint: true }); }
     catch (error) { if (error.code !== "ENOENT") throw fault("HISTORY_OBSERVATION_INDEX_UNAVAILABLE", error); }
-    if (existing && (!existing.isFile() || existing.isSymbolicLink() || existing.size === 0n)) throw fault("HISTORY_OBSERVATION_INDEX_INVALID");
+    if (existingOnly && !existing || existing && (!existing.isFile() || existing.isSymbolicLink() || existing.size === 0n)) throw fault("HISTORY_OBSERVATION_INDEX_INVALID");
     try {
-      db = new DatabaseSync(indexFile);
-      db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.min(5000, Number(busyTimeoutMs) || 0))}; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA cache_size=-4096; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;`);
+      if (existingOnly) {
+        // If the file disappears after lstat, SQLite must not create a new one.
+        const uri = pathToFileURL(indexFile);
+        uri.searchParams.set("mode", "rw");
+        db = new DatabaseSync(uri);
+      } else db = new DatabaseSync(indexFile);
+      db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.min(5000, Number(busyTimeoutMs) || 0))}; ${existingOnly ? "" : "PRAGMA journal_mode=DELETE;"} PRAGMA synchronous=FULL; PRAGMA cache_size=-4096; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;`);
+      if (existingOnly && db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "delete") throw fault("HISTORY_OBSERVATION_INDEX_INVALID");
       if (existing) {
         const before = await fileSystem.lstat(indexFile, { bigint: true });
-        if (!before.isFile() || before.isSymbolicLink() || before.dev !== existing.dev || before.ino !== existing.ino) throw fault("HISTORY_OBSERVATION_INDEX_INTEGRITY_CHANGED");
+        if (!before.isFile() || before.isSymbolicLink() || !sameFile(before, existing)) throw fault("HISTORY_OBSERVATION_INDEX_INTEGRITY_CHANGED");
         const input = { indexFile, expectedSignature: signature(before), busyTimeoutMs: Math.max(0, Math.min(5000, Number(busyTimeoutMs) || 0)),
           synchronousCheck: () => db.prepare("PRAGMA quick_check").get() };
         // Loading a fresh worker is a web-host capability. The private guarded
@@ -87,6 +95,7 @@ function createHistoryObservationIndex({ file, indexFile, checkpoint = async () 
         if (!check || Object.values(check)[0] !== "ok") throw fault("HISTORY_OBSERVATION_INDEX_INVALID");
         const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name);
         if (!tables.includes("metadata") || !tables.includes("physical_rows") || !tables.includes("raw_partitions")) throw fault("HISTORY_OBSERVATION_INDEX_INVALID");
+        dbIdentity = after;
       } else {
         db.exec(`CREATE TABLE IF NOT EXISTS metadata (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL, checksum TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS physical_rows (
@@ -109,9 +118,10 @@ function createHistoryObservationIndex({ file, indexFile, checkpoint = async () 
           CREATE INDEX IF NOT EXISTS history_append_id ON physical_rows(append_id);
           CREATE INDEX IF NOT EXISTS history_revision_partition ON physical_rows(revision_key,ordinal);`);
         await fileSystem.chmod?.(indexFile, 0o600);
+        dbIdentity = await fileSystem.lstat(indexFile, { bigint: true });
       }
     } catch (error) {
-      try { db?.close(); } catch {} db = null;
+      try { db?.close(); } catch {} db = null; dbIdentity = null;
       throw error?.code?.startsWith("HISTORY_OBSERVATION_") ? error : fault("HISTORY_OBSERVATION_INDEX_INVALID", error);
     }
   }
@@ -270,6 +280,73 @@ function createHistoryObservationIndex({ file, indexFile, checkpoint = async () 
     else result = await rebuild(old, current, localCheckpoint);
     last = result; return clone(result);
   }
+  // Explicit recovery for a remounted source; ordinary queries keep their
+  // original source validation and rebuild behavior.
+  async function verifyAndRebindSourceDeviceOwned({ checkpoint: localCheckpoint = checkpoint } = {}) {
+    if (typeof localCheckpoint !== "function") throw new TypeError("checkpoint is required");
+    await localCheckpoint();
+    await connect({ existingOnly: true });
+    const old = readMetadata(), current = await sourceStat();
+    if (!old?.source || !current) throw fault("HISTORY_OBSERVATION_SOURCE_DEVICE_MISMATCH");
+    const { size, mtimeNs, ctimeNs, ino, dev } = old.source;
+    if (![mtimeNs, ctimeNs, ino, dev].every(value => typeof value === "string" && /^-?\d+$/.test(value))
+      || old.source.signature !== signature(old.source) || old.lastOrdinal !== old.rows || typeof old.needsSeparator !== "boolean") {
+      throw fault("HISTORY_OBSERVATION_INDEX_INVALID");
+    }
+    const assertIndexFile = async () => {
+      let stat;
+      try { stat = await fileSystem.lstat(indexFile, { bigint: true }); }
+      catch (error) { throw fault("HISTORY_OBSERVATION_INDEX_INTEGRITY_CHANGED", error); }
+      if (!dbIdentity || !stat.isFile() || stat.isSymbolicLink() || !sameFile(stat, dbIdentity)) throw fault("HISTORY_OBSERVATION_INDEX_INTEGRITY_CHANGED");
+    };
+    const expectedMetadata = JSON.stringify(old);
+    const assertCurrent = async () => {
+      await assertIndexFile();
+      await assertSource(current);
+      if (JSON.stringify(readMetadata()) !== expectedMetadata) throw fault("HISTORY_OBSERVATION_INDEX_INTEGRITY_CHANGED");
+    };
+    const result = (status, value, linesVerified) => {
+      last = describeMeta(value, status === "current" ? "unchanged" : "source-device-rebound");
+      return { status, rows: value.rows, sourceBytes: value.source.size, generation: value.generation, linesVerified };
+    };
+    if (sameSource(old.source, current)) {
+      await assertCurrent();
+      return result("current", old, 0);
+    }
+    if (size !== current.size || mtimeNs !== current.mtimeNs || ctimeNs !== current.ctimeNs || ino !== current.ino || dev === current.dev) {
+      throw fault("HISTORY_OBSERVATION_SOURCE_DEVICE_MISMATCH");
+    }
+    await assertCurrent();
+    let chain = EMPTY_CHAIN, lastRowStart = 0, tailStart = current.size, needsSeparator = false, endsWithCR = false;
+    const scanned = await scanRange(0, (rawline, start, end, unterminated, terminator) => {
+      chain = hash(chain + hash(rawline + "\n"));
+      lastRowStart = start;
+      tailStart = unterminated ? start : end;
+      needsSeparator = unterminated;
+      endsWithCR = terminator === "\r";
+    }, localCheckpoint);
+    if (!sameSource(current, scanned.source)) throw fault("HISTORY_OBSERVATION_SOURCE_CHANGED");
+    if (scanned.scannedLines !== old.rows || chain !== old.chain || lastRowStart !== old.lastRowStart
+      || tailStart !== old.tailStart || needsSeparator !== old.needsSeparator || endsWithCR !== old.endsWithCR) {
+      throw fault("HISTORY_OBSERVATION_SOURCE_DEVICE_CONTENT_MISMATCH");
+    }
+    await localCheckpoint();
+    let transaction = false;
+    try {
+      // Keep the full source scan outside the write transaction. Revalidate
+      // the original metadata and source after obtaining the writer lock.
+      db.exec("BEGIN IMMEDIATE"); transaction = true;
+      if (onBeforePublish) await onBeforePublish({ mode: "source-device-rebound", rows: old.rows });
+      await assertCurrent();
+      const value = { ...old, source: current };
+      publish(value);
+      db.exec("COMMIT"); transaction = false;
+      return result("rebound", value, scanned.scannedLines);
+    } catch (error) {
+      if (transaction) { try { db.exec("ROLLBACK"); } catch {} }
+      throw error?.code?.startsWith("HISTORY_OBSERVATION_") ? error : fault("HISTORY_OBSERVATION_INDEX_WRITE_FAILED", error);
+    }
+  }
   async function listMonthsOwned() {
     const descriptor = await ensureOwned();
     const indexStat = async () => { try { return await fileSystem.lstat(indexFile, { bigint: true }); }
@@ -408,6 +485,7 @@ function createHistoryObservationIndex({ file, indexFile, checkpoint = async () 
   }
   return {
     ensure: () => schedule(() => ensureOwned()),
+    verifyAndRebindSourceDevice: options => schedule(() => verifyAndRebindSourceDeviceOwned(options)),
     readRows: (query, consume) => schedule(() => readOwned(query || {}, consume, "rows")),
     readLines: (query, consume) => schedule(() => readOwned(query || {}, consume, "lines")),
     readHeaders: (query, consume) => schedule(() => readOwned(query || {}, consume, "headers")),
@@ -422,7 +500,7 @@ function createHistoryObservationIndex({ file, indexFile, checkpoint = async () 
     append: (payload, options) => schedule(() => appendOwned(payload, options)),
     describe: () => last ? clone({ ...last, stats: { ...counters } }) : { version: VERSION, ready: false, stats: { ...counters } },
     stats: () => ({ ...counters }),
-    close: () => schedule(() => { db?.close(); db = null; closed = true; })
+    close: () => schedule(() => { db?.close(); db = null; dbIdentity = null; closed = true; })
   };
 }
 

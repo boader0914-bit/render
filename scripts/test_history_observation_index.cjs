@@ -94,6 +94,118 @@ test("unchanged restarts reuse the saved index without reading source bodies", a
   assert.equal((await rows(next)).length, 1); assert.equal(next.stats().bytesReadOriginal, 0); assert.deepEqual(await fs.readFile(f.file), original);
 });
 
+async function indexedDeviceFixture(t, content, mutateMetadata = () => {}) {
+  const f = await fixture(t, content);
+  const original = await f.store.ensure();
+  await f.store.close();
+  const db = new DatabaseSync(f.indexFile);
+  try {
+    const metadata = JSON.parse(db.prepare("SELECT payload FROM metadata WHERE id=1").get().payload);
+    metadata.source.dev = String(BigInt(metadata.source.dev) + 1n);
+    mutateMetadata(metadata);
+    const { size, mtimeNs, ctimeNs, ino, dev } = metadata.source;
+    metadata.source.signature = `${size}:${mtimeNs}:${ctimeNs}:${ino}:${dev}`;
+    const payload = JSON.stringify(metadata);
+    db.prepare("UPDATE metadata SET payload=?, checksum=? WHERE id=1").run(payload, sha(payload));
+    return { ...f, original };
+  } finally { db.close(); }
+}
+
+function indexContents(indexFile) {
+  const db = new DatabaseSync(indexFile, { readOnly: true });
+  try {
+    return {
+      metadata: db.prepare("SELECT * FROM metadata").all(),
+      observations: db.prepare("SELECT * FROM physical_rows ORDER BY ordinal").all(),
+      partitions: db.prepare("SELECT * FROM raw_partitions ORDER BY partition_key").all()
+    };
+  } finally { db.close(); }
+}
+
+test("verified device-only rebind retains the generation, raw bytes and all indexed observations", async t => {
+  const content = '\uFEFF{"observationId":"a","companyId":"업체","stayDate":"2026-12-01"}\r\n\r\n{partial\r';
+  const f = await indexedDeviceFixture(t, content), store = f.create();
+  const before = indexContents(f.indexFile), rawBefore = await fs.stat(f.file, { bigint: true });
+  const outcome = await store.verifyAndRebindSourceDevice();
+  assert.deepEqual(outcome, { status: "rebound", rows: 3, sourceBytes: Buffer.byteLength(content), generation: f.original.generation, linesVerified: 3 });
+  const after = indexContents(f.indexFile), rawAfter = await fs.stat(f.file, { bigint: true });
+  const previousMetadata = JSON.parse(before.metadata[0].payload), updatedMetadata = JSON.parse(after.metadata[0].payload);
+  assert.notEqual(previousMetadata.source.dev, updatedMetadata.source.dev);
+  assert.deepEqual(updatedMetadata, { ...previousMetadata, source: f.original.source });
+  assert.equal(after.metadata[0].checksum, sha(after.metadata[0].payload));
+  assert.deepEqual(after.observations, before.observations);
+  assert.deepEqual(after.partitions, before.partitions);
+  assert.equal(await fs.readFile(f.file, "utf8"), content);
+  for (const key of ["dev", "ino", "size", "mtimeNs", "ctimeNs"]) assert.equal(rawBefore[key], rawAfter[key]);
+  assert.equal(store.stats().bytesReadOriginal, Buffer.byteLength(content));
+  assert.equal(store.stats().rebuilt, 0);
+  assert.equal((await store.ensure()).mode, "unchanged");
+  assert.equal(store.stats().bytesReadOriginal, Buffer.byteLength(content));
+  assert.deepEqual(await store.verifyAndRebindSourceDevice(), { ...outcome, status: "current", linesVerified: 0 });
+  assert.equal(store.stats().bytesReadOriginal, Buffer.byteLength(content));
+  assert.deepEqual(indexContents(f.indexFile), after);
+});
+
+test("device rebind rejects non-device stamp mismatches without reading or rebuilding", async t => {
+  const f = await indexedDeviceFixture(t, '{"observationId":"a"}\n', metadata => { metadata.source.ino = "0"; });
+  const store = f.create(), before = indexContents(f.indexFile);
+  await assert.rejects(store.verifyAndRebindSourceDevice(), { code: "HISTORY_OBSERVATION_SOURCE_DEVICE_MISMATCH" });
+  assert.equal(store.stats().bytesReadOriginal, 0);
+  assert.equal(store.stats().rebuilt, 0);
+  assert.deepEqual(indexContents(f.indexFile), before);
+});
+
+test("device rebind rejects a different normalized chain, physical count or append boundary", async t => {
+  for (const mutate of [metadata => { metadata.chain = "0".repeat(64); }, metadata => { metadata.rows++; metadata.lastOrdinal++; },
+    metadata => { metadata.lastRowStart--; }]) {
+    const f = await indexedDeviceFixture(t, '{"observationId":"a"}\n{"observationId":"b"}\r', mutate);
+    const store = f.create(), before = indexContents(f.indexFile);
+    await assert.rejects(store.verifyAndRebindSourceDevice(), { code: "HISTORY_OBSERVATION_SOURCE_DEVICE_CONTENT_MISMATCH" });
+    assert.equal(store.stats().rebuilt, 0);
+    assert.deepEqual(indexContents(f.indexFile), before);
+  }
+});
+
+test("device rebind rechecks the original after scanning and rolls back before publishing", async t => {
+  const f = await indexedDeviceFixture(t, '{"observationId":"a"}\n'), before = indexContents(f.indexFile);
+  const store = f.create({ onBeforePublish: async () => { await fs.appendFile(f.file, "{}\n"); } });
+  await assert.rejects(store.verifyAndRebindSourceDevice(), { code: "HISTORY_OBSERVATION_SOURCE_CHANGED" });
+  assert.deepEqual(indexContents(f.indexFile), before);
+});
+
+test("device rebind rechecks the previously verified index metadata in the write transaction", async t => {
+  const f = await indexedDeviceFixture(t, '{"observationId":"a"}\n'), before = indexContents(f.indexFile);
+  const store = f.create();
+  let checkpoints = 0;
+  await assert.rejects(store.verifyAndRebindSourceDevice({ checkpoint: async () => {
+    if (++checkpoints !== 2) return;
+    const db = new DatabaseSync(f.indexFile);
+    try {
+      const metadata = JSON.parse(before.metadata[0].payload);
+      metadata.generation++;
+      const payload = JSON.stringify(metadata);
+      db.prepare("UPDATE metadata SET payload=?, checksum=? WHERE id=1").run(payload, sha(payload));
+    } finally { db.close(); }
+  } }), { code: "HISTORY_OBSERVATION_INDEX_INTEGRITY_CHANGED" });
+  const after = indexContents(f.indexFile);
+  assert.equal(JSON.parse(after.metadata[0].payload).generation, f.original.generation + 1);
+  assert.equal(JSON.parse(after.metadata[0].payload).source.dev, JSON.parse(before.metadata[0].payload).source.dev);
+  assert.deepEqual(after.observations, before.observations);
+  assert.deepEqual(after.partitions, before.partitions);
+});
+
+test("device rebind requires an existing valid index and never creates one", async t => {
+  const f = await fixture(t, '{"observationId":"a"}\n');
+  await assert.rejects(f.store.verifyAndRebindSourceDevice(), { code: "HISTORY_OBSERVATION_INDEX_INVALID" });
+  await assert.rejects(fs.lstat(path.dirname(f.indexFile)), { code: "ENOENT" });
+  await f.store.ensure();
+  await f.store.close();
+  const db = new DatabaseSync(f.indexFile);
+  try { db.exec("UPDATE metadata SET checksum='invalid'"); }
+  finally { db.close(); }
+  await assert.rejects(f.create().verifyAndRebindSourceDevice(), { code: "HISTORY_OBSERVATION_INDEX_INVALID" });
+});
+
 test("trusted append reads appended bytes only and rehashes touched partitions while preserving others", async t => {
   const source = [{ observationId: "a", companyKey: "a", stayDate: "2026-09-01", runId: "first" }, { observationId: "b", companyKey: "b", stayDate: "2026-08-01", runId: "older" }];
   const f = await fixture(t, source.map(line).join("\n") + "\n");

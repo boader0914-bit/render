@@ -8,7 +8,7 @@ const entry=source.lastIndexOf('\napplicationStartup.phase("seed_outputs"'),star
 assert.ok(entry>0&&startup.includes("server.listen(PORT, HOST"));
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const POLICY_SHA="8bd1fbe886fe769635f0ff46333e39b5e3ebfeb0b555a411d467a79ceebce57a";
-async function fixture(t,{port=0,coordination=Promise.resolve(),retire=null,loggerError=false,platform="linux",dataDir="/var/data",codeRoot="/opt/render/project/src"}={}){
+async function fixture(t,{port=0,coordination=Promise.resolve(),retire=null,loggerError=false,platform="linux",dataDir="/var/data",codeRoot="/opt/render/project/src",reviewedReplay=false}={}){
   const server=http.createServer(),logs=[],calls=[],retirementLogs=[],retirementInputs=[];let ownTimer=null,cleared=0;
   const life=createApplicationStartupLifetime({onLog:event=>logs.push(event),setIntervalImpl:(callback,ms)=>{ownTimer=setInterval(callback,ms);return ownTimer;},clearIntervalImpl:timer=>{assert.equal(timer,ownTimer);clearInterval(timer);cleared++;}});
   life.begin("module_initialization");
@@ -22,13 +22,15 @@ async function fixture(t,{port=0,coordination=Promise.resolve(),retire=null,logg
     },
     seedOutputsFromRepo:async()=>{calls.push("seed");},collectorBrokerReady:coordination,
     collectionRotationScheduler:{status:async()=>{calls.push("coordination");},start:async()=>{calls.push("rotation-start");}},
+    prepareReviewedGyeongnamReplay:async()=>{if(reviewedReplay)calls.push("reviewed-replay-prepare");return reviewedReplay;},
+    enqueueReviewedGyeongnamReplay:async()=>{calls.push("reviewed-replay-enqueue");},
     companyBootstrapStore:{get:async()=>{calls.push("company-bootstrap");return {cacheStatus:"synthetic",data:{totalCompanies:1},json:Buffer.from("[]"),gzip:Buffer.from("synthetic")};}},
     monthlyReportSources:{options:async()=>{calls.push("selectors");return {selectorCache:{storage:"synthetic"}};}},
     companyIntegratedCatalog:{prepare:async()=>{calls.push("catalog");},status:()=>({status:"synthetic"})},
     readCompanyIntegratedRevision:Object.assign(async()=>{}, {prepare:async()=>{calls.push("revision");}}),runAnalyticalWork:async operation=>operation(),server,
     companyIntegratedDb:{bootstrap:async()=>{assert.equal(server.listening,true);calls.push("company-background");}},industryAnalysisService:{bootstrap:async()=>{assert.equal(server.listening,true);calls.push("industry-background");}},
     searchDemandScheduler:{start(){}},insightIntegration:null,regionalMarketMissingWeekly:{start(){}},regionalMarketBootstrap:{start(){}},dailyKeywordCollectionScheduler:{start:async()=>({enabled:false})},keywordWorkerSchedulers:{},
-    releaseCommittedCollectionPostprocess:async()=>{},collectionPostprocessQueue:{start:async()=>{}},keywordMonthlyRefreshIntegration:{start:async()=>{}},
+    releaseCommittedCollectionPostprocess:async()=>{},collectionPostprocessQueue:{start:async()=>{calls.push("postprocess-start");}},keywordMonthlyRefreshIntegration:{start:async()=>{calls.push("monthly-refresh-start");}},keywordMonthlyVerifiedDecemberAutoRefresh:{start:async()=>{}},
     tourismVisitorMonthlyScheduler:{start:()=>({enabled:false})},tourismDemandStrengthBackfillScheduler:{start:()=>({enabled:false})},masterDbDualWriteQueue:{mode:"off"},setInterval:()=>({unref(){}})};
   const completed=vm.runInNewContext(startup,context);return {server,life,logs,calls,retirementLogs,retirementInputs,completed,getTimer:()=>ownTimer,cleared:()=>cleared};
 }
@@ -39,6 +41,12 @@ test("earliest startup milestone precedes application imports and guarded readin
   assert.equal(f.server.listening,true);assert.ok(f.server.address().port>0);assert.equal(f.server.listenerCount("error"),0);assert.equal(f.life.status().terminal,"listening");assert.equal(f.cleared(),1);assert.equal(f.getTimer()._destroyed,true);
   assert.deepEqual(f.logs.filter(event=>event.event==="phase_start").map(event=>event.phase),["seed_outputs","collector_coordination","rotation_state","company_bootstrap","monthly_selector","integrated_catalog","integrated_revision","listen"]);
   assert.equal(f.logs[0].phase,"module_initialization");assert.deepEqual(f.calls.slice(0,6),["seed","coordination","company-bootstrap","selectors","catalog","revision"]);assert.ok(f.calls.includes("company-background")&&f.calls.includes("industry-background"));
+});
+
+test("reviewed source rebind precedes saved-data readers and the replay starts only after the queue",async t=>{
+  const f=await fixture(t,{reviewedReplay:true});await f.completed;await tick();
+  const milestones=["coordination","reviewed-replay-prepare","company-bootstrap","selectors","postprocess-start","reviewed-replay-enqueue","monthly-refresh-start"];
+  assert.deepEqual(f.calls.filter(call=>milestones.includes(call)),milestones);
 });
 
 test("actual EADDRINUSE rejects readiness, clears the lifetime and never starts aggregate adapters",async t=>{

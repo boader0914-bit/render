@@ -1,6 +1,7 @@
 "use strict";
 const assert = require("node:assert/strict"), fs = require("node:fs/promises"), path = require("node:path"), os = require("node:os");
 const { test } = require("node:test");
+const { createHash } = require("node:crypto");
 const { createCollectionPostprocessQueue } = require("./lib/collection_postprocess_queue.cjs");
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 async function fixture(t, options = {}) {
@@ -102,6 +103,124 @@ test("retry delays are capped, failures stay visible, terminal failure never res
   await queue.enqueue("run_failure"); assert.equal(await queue.runOnce(), null); assert.equal(calls, 3);
   const text = await fs.readFile(queue.stateFile, "utf8"); assert.equal(text.includes("private password"), false);
   assert.equal((await f.create().get("run_failure")).state, "failed");
+});
+
+const testSha = bytes => createHash("sha256").update(bytes).digest("hex");
+const replayContext = { manifestSha256: "ab".repeat(32), workerKey: "web" };
+const historyIndexFailure = "HISTORY_OBSERVATION_INDEX_WRITE_FAILED";
+async function failHistoryIndex(f, queue, runId, context = {}) {
+  await queue.enqueue(runId, { context });
+  for (const delay of [0, 10, 20]) {
+    f.advance(delay);
+    await queue.runOnce();
+  }
+  const name = testSha(runId);
+  const root = path.join(f.dataDir, "collection_postprocess");
+  const record = path.join(root, "runs", name + ".json");
+  const audit = path.join(root, "replays", name + ".failed.json");
+  const original = await fs.readFile(record);
+  return { record, audit, original, expectedReceiptSha256: testSha(original) };
+}
+
+test("a reviewed index-write failure replays exactly once and retains its exact 3/3 receipt across restart", async t => {
+  const calls = [];
+  const f = await fixture(t, { retryBaseMs: 10, processRun: async (id, context) => {
+    calls.push([id, context.attempt]);
+    if (context.attempt <= 3) throw Object.assign(new Error("private failure"), { code: historyIndexFailure });
+    assert.equal(context.manifestSha256, replayContext.manifestSha256);
+    return { appended: 0, sourceManifestSha256: context.manifestSha256 };
+  } });
+  const queue = f.create(), target = await failHistoryIndex(f, queue, "run_reviewed");
+  assert.equal((await queue.get("run_reviewed")).state, "failed");
+  const queued = await queue.replayFailed("run_reviewed", { expectedReceiptSha256: target.expectedReceiptSha256, context: replayContext });
+  assert.equal(queued.state, "queued");
+  assert.equal(queued.attempts, 3);
+  assert.equal(queued.maxAttempts, 4);
+  assert.equal(queued.reason, "reviewed_observation_index_replay");
+  assert.equal(queued.recoveredAt, queued.updatedAt);
+  assert.equal(queued.context, undefined);
+  assert.deepEqual(await fs.readFile(target.audit), target.original);
+  await assert.rejects(queue.replayFailed("run_reviewed", { expectedReceiptSha256: target.expectedReceiptSha256, context: replayContext }),
+    { code: "COLLECTION_POSTPROCESS_REPLAY_RECEIPT_MISMATCH" });
+  await queue.close();
+  const restarted = f.create(), complete = await restarted.runOnce();
+  assert.equal(complete.state, "complete");
+  assert.equal(complete.attempts, 4);
+  assert.equal(complete.result.sourceManifestSha256, replayContext.manifestSha256);
+  assert.equal(await restarted.runOnce(), null);
+  assert.deepEqual(calls, [1, 2, 3, 4].map(attempt => ["run_reviewed", attempt]));
+  assert.deepEqual(await fs.readFile(target.audit), target.original);
+});
+
+test("receipt bytes, eligible failure, matching scope, and an idle queue are required before creating a replay audit", async t => {
+  const f = await fixture(t, { retryBaseMs: 10, processRun: async id => {
+    throw Object.assign(new Error("failed processing"), { code: id === "run_other_failure" ? "UNRELATED_FAILURE" : historyIndexFailure });
+  } });
+  const queue = f.create(), target = await failHistoryIndex(f, queue, "run_reviewed"), other = await failHistoryIndex(f, queue, "run_other_failure");
+  await assert.rejects(queue.replayFailed("run_reviewed", { expectedReceiptSha256: "ff".repeat(32), context: replayContext }),
+    { code: "COLLECTION_POSTPROCESS_REPLAY_RECEIPT_MISMATCH" });
+  await assert.rejects(queue.replayFailed("run_other_failure", { expectedReceiptSha256: other.expectedReceiptSha256, context: replayContext }),
+    { code: "COLLECTION_POSTPROCESS_REPLAY_NOT_ELIGIBLE" });
+  await assert.rejects(queue.replayFailed("run_reviewed", { expectedReceiptSha256: target.expectedReceiptSha256,
+    context: { ...replayContext, scheduleOccurrenceId: "rotation_fixture_1" } }), { code: "COLLECTION_POSTPROCESS_REPLAY_SCOPE_MISMATCH" });
+  await queue.enqueue("run_unrelated", { deferred: true });
+  await assert.rejects(queue.replayFailed("run_reviewed", { expectedReceiptSha256: target.expectedReceiptSha256, context: replayContext }),
+    { code: "COLLECTION_POSTPROCESS_REPLAY_BUSY" });
+  await assert.rejects(fs.access(target.audit), { code: "ENOENT" });
+  await assert.rejects(fs.access(other.audit), { code: "ENOENT" });
+  assert.deepEqual(await fs.readFile(target.record), target.original);
+  assert.deepEqual(await fs.readFile(other.record), other.original);
+  assert.equal((await queue.get("run_unrelated")).state, "held");
+});
+
+test("a matching replay audit allows retry before commit and prevents a second attempt after a fourth failure", async t => {
+  let faultBeforeCommit = false;
+  const f = await fixture(t, { retryBaseMs: 10, processRun: async () => { throw Object.assign(Error("failed processing"), { code: historyIndexFailure }); } });
+  const queue = f.create({ fileSystem: { ...fs, rename: async (source, target) => {
+    if (faultBeforeCommit && target.includes(path.sep + "pending" + path.sep)) throw Object.assign(Error("write failed"), { code: "ENOSPC" });
+    return fs.rename(source, target);
+  } } });
+  const target = await failHistoryIndex(f, queue, "run_reviewed");
+  const options = { expectedReceiptSha256: target.expectedReceiptSha256, context: replayContext };
+  faultBeforeCommit = true;
+  await assert.rejects(queue.replayFailed("run_reviewed", options), { code: "COLLECTION_POSTPROCESS_STORE_WRITE_FAILED" });
+  assert.deepEqual(await fs.readFile(target.audit), target.original);
+  assert.deepEqual(await fs.readFile(target.record), target.original);
+  await queue.close();
+  const restarted = f.create();
+  assert.equal((await restarted.replayFailed("run_reviewed", options)).state, "queued");
+  const failed = await restarted.runOnce();
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.attempts, 4);
+  assert.equal(failed.nextAttemptAt, null);
+  await assert.rejects(restarted.replayFailed("run_reviewed", { ...options,
+    expectedReceiptSha256: testSha(await fs.readFile(target.record)) }), { code: "COLLECTION_POSTPROCESS_REPLAY_NOT_ELIGIBLE" });
+  assert.equal(await restarted.runOnce(), null);
+  assert.deepEqual(await fs.readFile(target.audit), target.original);
+});
+
+test("a published replay record with a missing queue-index acknowledgement restarts without another replay", async t => {
+  let failIndex = false, replayCalls = 0;
+  const f = await fixture(t, { retryBaseMs: 10, processRun: async (_id, { attempt }) => {
+    if (attempt <= 3) throw Object.assign(Error("failed processing"), { code: historyIndexFailure });
+    replayCalls++;
+  } });
+  const queue = f.create({ fileSystem: { ...fs, rename: async (source, target) => {
+    if (failIndex && target.endsWith(path.sep + "queue.json")) throw Object.assign(Error("index write failed"), { code: "ENOSPC" });
+    return fs.rename(source, target);
+  } } });
+  const target = await failHistoryIndex(f, queue, "run_reviewed");
+  const options = { expectedReceiptSha256: target.expectedReceiptSha256, context: replayContext };
+  failIndex = true;
+  await assert.rejects(queue.replayFailed("run_reviewed", options), { code: "COLLECTION_POSTPROCESS_STORE_WRITE_FAILED" });
+  assert.deepEqual(await fs.readFile(target.audit), target.original);
+  await queue.close();
+  const restarted = f.create();
+  assert.equal((await restarted.get("run_reviewed")).state, "queued");
+  await assert.rejects(restarted.replayFailed("run_reviewed", options), { code: "COLLECTION_POSTPROCESS_REPLAY_RECEIPT_MISMATCH" });
+  assert.equal((await restarted.runOnce()).state, "complete");
+  assert.equal(await restarted.runOnce(), null);
+  assert.equal(replayCalls, 1);
 });
 
 test("nonretryable processing failure preserves the last normal derived file and safe error only", async t => {

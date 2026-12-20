@@ -109,6 +109,7 @@ const { inspectResult: inspectDailyCollectionResult, allowsDerivedUpdates } = re
 const { readCollectionDiagnostics } = require("./lib/collection_diagnostics.cjs");
 const { createCollectionHistory } = require("./lib/collection_history.cjs");
 const { createCollectionPostprocessQueue } = require("./lib/collection_postprocess_queue.cjs");
+const gyeongnamSavedRunReplay = require("./lib/gyeongnam_saved_run_replay.cjs");
 const { createHistoryObservationIndex } = require("./lib/history_observation_index.cjs");
 const { createRunCatalog } = require("./lib/run_catalog.cjs");
 const { createMasterDbDualWriteQueue } = require("./master_db_dual_write.cjs");
@@ -298,7 +299,9 @@ const masterDbDualWriteQueue = createMasterDbDualWriteQueue({
 const collectionPostprocessQueue = createCollectionPostprocessQueue({
   dataDir: HISTORY_DIR,
   processRun: processCollectionPostprocess,
-  canProcess: () => !Object.values(crawlLanes).some(lane => lane.activeCrawlJob || lane.activeCrawlPromise),
+  canProcess: (_runId, job) => job.reason === "reviewed_observation_index_replay"
+    ? assertReviewedGyeongnamCollectorsIdle().then(() => true)
+    : !Object.values(crawlLanes).some(lane => lane.activeCrawlJob || lane.activeCrawlPromise),
   maxAttempts: 3, maxRetained: 1000
 });
 const specialDaysService = createSpecialDaysService({
@@ -2519,7 +2522,59 @@ async function enqueueCollectionPostprocess(job, result, { endedAt, stageTimings
 
 async function processCollectionPostprocess(runId, context) {
   const waitingAt = Date.now();
-  return runAnalyticalWork(() => processCollectionPostprocessOwned(runId, context, Date.now() - waitingAt), { priority: "foreground", kind: "collection-postprocess" });
+  const work = () => runAnalyticalWork(() => processCollectionPostprocessOwned(runId, context, Date.now() - waitingAt), { priority: "foreground", kind: "collection-postprocess" });
+  if (context.reviewedGyeongnamArchive !== true) return work();
+  assertReviewedGyeongnamReplayIdle();
+  collectionRecoveryActive = true;
+  try { return await work(); }
+  finally { collectionRecoveryActive = false; }
+}
+
+function assertReviewedGyeongnamReplayIdle() {
+  const snapshot = collectionRotationScheduler.monitorSnapshot();
+  const paused = snapshot.planState === "paused" || (snapshot.planState === "review" && snapshot.reason === "PROVIDER_ACCESS_RESTRICTED");
+  if (!snapshot.available || snapshot.enabled !== false || !paused || snapshot.activeSlotId ||
+      snapshot.items.some(item => item.status === "running") || collectionRecoveryActive || collectorProtectionReviewWorkers.size ||
+      Object.values(crawlLanes).some(lane => lane.activeCrawlJob || lane.activeCrawlPromise || lane.crawlQueue.length)) {
+    throw Object.assign(new Error("COLLECTION_REVIEWED_REPLAY_NOT_IDLE"), { code: "COLLECTION_REVIEWED_REPLAY_NOT_IDLE", retryable: false });
+  }
+}
+
+async function assertReviewedGyeongnamCollectorsIdle() {
+  assertReviewedGyeongnamReplayIdle();
+  await collectorBrokerReady;
+  const states = await Promise.all(Object.values(collectorControllers()).map(controller => controller.status()));
+  if (states.some(state => state.activeJobId || state.queued || /RESTART_INTERRUPTED|STATE_LOST|STATE_UNKNOWN|WORKER_TIMEOUT/.test(state.errorCode || ""))) {
+    throw Object.assign(new Error("COLLECTION_REVIEWED_REPLAY_WORKER_BUSY"), { code: "COLLECTION_REVIEWED_REPLAY_WORKER_BUSY", retryable: false });
+  }
+  assertReviewedGyeongnamReplayIdle();
+}
+
+async function prepareReviewedGyeongnamReplay() {
+  if (!await gyeongnamSavedRunReplay.readIntent(DATA_DIR)) return false;
+  const { runId } = gyeongnamSavedRunReplay;
+  const existing = await collectionPostprocessQueue.status({ runId });
+  if (existing?.status !== "failed" || existing.recoveredAt || existing.attempts !== 3) return false;
+  const queue = await collectionPostprocessQueue.status({ limit: 0 });
+  if (queue.active || queue.closed || queue.errorCode || ["queued", "running", "held"].some(status => queue.counts[status])) {
+    throw Object.assign(new Error("COLLECTION_REVIEWED_REPLAY_QUEUE_BUSY"), { code: "COLLECTION_REVIEWED_REPLAY_QUEUE_BUSY" });
+  }
+  await gyeongnamSavedRunReplay.verifyFailedReceipt(HISTORY_DIR);
+  await gyeongnamSavedRunReplay.verifyArchive(resolveRunDir(runId));
+  await assertReviewedGyeongnamCollectorsIdle();
+  const verified = await sharedWrite(() => historyObservationIndex.verifyAndRebindSourceDevice());
+  console.info("collection_reviewed_gyeongnam_source_verified", JSON.stringify(verified));
+  return true;
+}
+
+async function enqueueReviewedGyeongnamReplay() {
+  const { runId, plan, manifestSha256, failedReceiptSha256 } = gyeongnamSavedRunReplay;
+  const manifest = await gyeongnamSavedRunReplay.verifyArchive(resolveRunDir(runId));
+  await assertReviewedGyeongnamCollectorsIdle();
+  await collectionPostprocessQueue.replayFailed(runId, { expectedReceiptSha256: failedReceiptSha256, context: {
+    plan, manifestSha256, reviewedGyeongnamArchive: true, scheduleOccurrenceId: null, workerKey: "web",
+    trigger: "manual", collectionSource: "admin_search", sourceRole: "admin", collectionFinishedAt: manifest.collectedAt
+  } });
 }
 function keywordMonthlyCollectionsIdle() {
   if (Object.values(crawlLanes).some(lane => lane.activeCrawlJob || lane.activeCrawlPromise)) return false;
@@ -2564,12 +2619,34 @@ async function processCollectionPostprocessOwned(runId, context, analyticalWaitM
   if (!manifest || collectionQuality?.status !== "complete" || !allowsDerivedUpdates(manifest)) {
     throw Object.assign(new Error("Stored collection no longer satisfies completion checks"), { code: "COLLECTION_POSTPROCESS_QUALITY_HOLD", retryable: false });
   }
+  const reviewedRepair = context.reviewedGyeongnamArchive === true;
+  if (reviewedRepair) {
+    if (runId !== gyeongnamSavedRunReplay.runId || context.attempt !== 4 || context.manifestSha256 !== gyeongnamSavedRunReplay.manifestSha256) {
+      throw Object.assign(new Error("COLLECTION_REVIEWED_REPLAY_SCOPE_CHANGED"), { code: "COLLECTION_REVIEWED_REPLAY_SCOPE_CHANGED", retryable: false });
+    }
+    await step("reviewedArchiveMs", () => gyeongnamSavedRunReplay.verifyArchive(runDir));
+    await step("reviewedIndexSourceMs", () => sharedWrite(() => historyObservationIndex.verifyAndRebindSourceDevice()));
+    const previous = await historyObservationIndex.readHeaders({ runId }, () => {});
+    if (previous.selectedRows !== 0) {
+      throw Object.assign(new Error("COLLECTION_REVIEWED_REPLAY_EXISTING_OBSERVATIONS"), { code: "COLLECTION_REVIEWED_REPLAY_EXISTING_OBSERVATIONS", retryable: false });
+    }
+  }
   const result = { runId, output: manifest, collectionQuality };
   result.history = await step("historyMs", () => appendHistoryForRun(runId, {
     skipExternal: true, onStage: (key, elapsedMs) => { stages[key] = elapsedMs; }
   }));
   if (result.history?.companyMaster?.error || ["run_not_found", "scheduled_collection_quality_hold"].includes(result.history?.reason)) {
     throw Object.assign(new Error("Company history could not be integrated"), { code: "COLLECTION_POSTPROCESS_HISTORY_FAILED" });
+  }
+  if (reviewedRepair) {
+    if (result.history.observationIndex?.updated !== true || !(result.history.appended > 0)) {
+      throw Object.assign(new Error("COLLECTION_REVIEWED_REPLAY_INDEX_UNCONFIRMED"), { code: "COLLECTION_REVIEWED_REPLAY_INDEX_UNCONFIRMED", retryable: false });
+    }
+    const observed = await step("reviewedRunReadbackMs", () => historyObservationIndex.readHeaders({ runId }, () => {}));
+    if (observed.selectedRows !== result.history.appended) {
+      throw Object.assign(new Error("COLLECTION_REVIEWED_REPLAY_COUNT_MISMATCH"), { code: "COLLECTION_REVIEWED_REPLAY_COUNT_MISMATCH", retryable: false });
+    }
+    return { stages, elapsedMs: Date.now() - began, appended: result.history.appended, sourceManifestSha256: context.manifestSha256 };
   }
   result.crawlTiming = await step("timingMs", () => appendCrawlTimingEntry({
     plan: context.plan, estimate: context.estimate, startedAt: new Date(context.startedAt), endedAt: new Date(context.endedAt),
@@ -20961,6 +21038,11 @@ applicationStartup.phase("seed_outputs", () => seedOutputsFromRepo())
     // Restore persisted coordination before any existing scheduler can dispatch.
     await applicationStartup.phase("collector_coordination", () => collectorBrokerReady);
     await applicationStartup.phase("rotation_state", () => collectionRotationScheduler.status());
+    const reviewedGyeongnamReplayReady = await prepareReviewedGyeongnamReplay().catch(error => {
+      console.error("collection_reviewed_gyeongnam_prepare_failed",
+        /^[A-Z][A-Z0-9_]{1,99}$/.test(error?.code || "") ? error.code : "COLLECTION_REVIEWED_REPLAY_UNAVAILABLE");
+      return false;
+    });
     // Fixed read-only B3 observation; this is never lease release permission.
     let fixedB3Observation = null;
     try {
@@ -21094,6 +21176,8 @@ applicationStartup.phase("seed_outputs", () => seedOutputsFromRepo())
       // stored slot/run identity. An unconfirmed slot remains held for review.
       releaseCommittedCollectionPostprocess().then(async () => {
         await collectionPostprocessQueue.start();
+        if (reviewedGyeongnamReplayReady) await enqueueReviewedGyeongnamReplay().catch(error => console.error("collection_reviewed_gyeongnam_replay_failed",
+          /^[A-Z][A-Z0-9_]{1,99}$/.test(error?.code || "") ? error.code : "COLLECTION_REVIEWED_REPLAY_UNAVAILABLE"));
         keywordMonthlyRefreshIntegration.start().catch(error => console.error("keyword_monthly_refresh_start_failed",
           /^KEYWORD_[A-Z0-9_]{1,120}$/.test(error?.code || "") ? error.code : "KEYWORD_REFRESH_UNAVAILABLE"));
         // The independent snapshot reconciles completed DB receipts after queue recovery.
