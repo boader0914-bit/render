@@ -170,6 +170,14 @@ const LOCATION_SCORE_OVERRIDES_FILE = path.join(CONFIG_DIR, "location_score_over
 const LEGACY_B2B_MEMBERS_FILE = path.join(CONFIG_DIR, "b2b_members.json");
 const B2B_MEMBERS_FILE = path.join(CUSTOMER_DB_DIR, "b2b_members.json");
 const HISTORY_DIR = path.join(DATA_DIR, "history");
+if (HAS_RENDER_DISK && DATA_DIR === RENDER_DISK_DIR) {
+  try {
+    console.log("history_index_startup", JSON.stringify(require("./lib/history_index_startup.cjs").checkPendingHistoryIndex(DATA_DIR)));
+  } catch (error) {
+    // Preserve the normal startup checks and never bypass an active lock.
+    console.warn("history_index_startup", JSON.stringify({state:"check_failed",code:error?.errcode || error?.code}));
+  }
+}
 const collectionHistory = createCollectionHistory({ dataDir: DATA_DIR, outputsDir: OUTPUTS_DIR,
   readRotationHistory: () => {
     const items=[];
