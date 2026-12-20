@@ -46,7 +46,7 @@ function harness(options = {}) {
     loadHistoricalNaverBookingBusinessMap, getHistoricalNaverBookingBusiness, getNaverDailySchedule,
     addCollectionDiagnostics, diagnostics: scheduledCollectionDiagnostics,
     collectNaverSchedulesForItems, collectWeeklyNaverAvailability, collectNaverBookingAvailability, compactNaverScheduleDetail, productCoverage, outputDir: OUTPUT_DIR,
-    profile: COLLECTION_PROFILE, searchRegion: SEARCH_REGION, collectNaverMain, enrichNaverRowsWithBookingAvailability,
+    profile: COLLECTION_PROFILE, searchRegion: SEARCH_REGION, query: NAVER_QUERY, collectNaverMain, enrichNaverRowsWithBookingAvailability,
     concurrency: [NAVER_BOOKING_DETAIL_CONCURRENCY, NAVER_SCHEDULE_CONCURRENCY, NAVER_OTA_OBSERVATION_CONCURRENCY],
   })`, context);
   return { ...exports, writes, logs, process: processMock };
@@ -912,7 +912,7 @@ test("company search reads a placeList response and excludes unrelated companies
   assert.equal(result.attemptedQueries[0].searchType,"placeList"); assert.equal(result.attemptedQueries[0].filteredOut,1);
 });
 
-test("keyword search reads only classified lodging from the matching generic list and keeps provider ranks", async () => {
+test("keyword search assigns consecutive lodging ranks and retains the original list positions", async () => {
   const query = "가평 글램핑";
   const listKey = (input) => `placeList(${JSON.stringify({ input })})`;
   const refs = ["cafe", "camp", "duplicate", "retail", "broken", "advertisement", "pension", "badId", "unknown"].map(__ref => ({ __ref }));
@@ -934,19 +934,52 @@ test("keyword search reads only classified lodging from the matching generic lis
   };
   let calls = 0;
   const crawler = harness({ keyword:"가평글램핑", env:{ COLLECTOR_WEB_RUNTIME:"1", SEARCH_MODE:"keyword", DETAIL_RANK_RANGES:"1-1" },
+    setup:'collectNaverBookingAvailability = async placeId => ({ status:"성공", bookingBusinessId:placeId });',
     fetchImpl:async()=>{ calls++; return new Response(`window.__APOLLO_STATE__ = ${JSON.stringify(state)};`); } });
   const result = await crawler.collectNaverMain();
   const [attempt] = result.attemptedQueries;
   assert.equal(result.total, 419);
   assert.equal(result.scannedPlaceListRows, 9);
-  assert.deepEqual(Array.from(result.overall, row => [row.place_id, row.overall_rank, row.예약]), [["101",2,"Y"],["105",7,"N"]]);
+  assert.deepEqual(Array.from(result.overall, row => [row.place_id, row.overall_rank, row.provider_rank, row.예약]), [["101",1,2,"Y"],["105",2,7,"N"]]);
   assert.equal(attempt.searchType, "placeList");
   assert.equal(attempt.matched, 2);
   assert.equal(attempt.filteredOut, 7);
-  assert.equal(attempt.requestedRankMatches, 0);
+  assert.equal(attempt.requestedRankMatches, 1);
   assert.equal(attempt.responseShape.families.placeList.selected.businessesItems.count, 9);
-  assert.equal((await crawler.enrichNaverRowsWithBookingAvailability(result.overall)).collected, 0);
+  assert.equal((await crawler.enrichNaverRowsWithBookingAvailability(result.overall)).collected, 1);
+  assert.equal(result.overall[0].네이버예약사업자ID, "101");
   assert.equal(calls, 1);
+});
+
+test("keyword detail uses only eligible organic positions even with inline and separate ads", async () => {
+  for (const family of ["accommodationSearch", "placeList"]) {
+    const query = harness({ env:{ SEARCH_MODE:"keyword" } }).query;
+    const makeKey = (type, input) => type + "(" + JSON.stringify({ input }) + ")";
+    const places = Array.from({ length: 11 }, (_, i) => ({
+      name: "테스트 숙소 " + i, id: String(100 + i), category: "펜션", hasBooking: i !== 4
+    }));
+    const ads = [{ ...places[2], isAd: true }, { ...places[10], adId:"ad" }, { ...places[0], id:"900", isAdvertisement:true }];
+    const list = { items: [...ads, ...places] };
+    const state = { ROOT_QUERY: {
+      [makeKey(family, { query, display:50 })]: family === "placeList" ? { businesses:list } : { business:list },
+      [makeKey("adBusinesses", { query, businessType:"accommodation" })]: { items:[] },
+      [makeKey("adBusinesses", { query, businessType:"place" })]: { items:[places[2],places[6]] },
+      [makeKey("adBusinesses", { query:"경기 글램핑", businessType:"place" })]: { items:[places[1]] }
+    } };
+    const crawler = harness({
+      env: { SEARCH_MODE:"keyword", DETAIL_RANK_RANGES:"1-10", COLLECTOR_WEB_RUNTIME:"1" },
+      setup:'collectNaverBookingAvailability = async placeId => ({ status:"성공", bookingBusinessId:placeId });',
+      fetchImpl: async () => new Response(`window.__APOLLO_STATE__ = ${JSON.stringify(state)};`)
+    });
+    const { overall, ads:advertised } = await crawler.collectNaverMain();
+    assert.deepEqual(Array.from(overall, r => [r.overall_rank,r.provider_rank]), places.map((_,i)=>[i+1,i+4]));
+    assert.deepEqual(Array.from(advertised, r => r.place_id), ["102","106","110","900"]);
+    const result = await crawler.enrichNaverRowsWithBookingAvailability([...overall,...advertised]);
+    assert.equal(result.collected, 9);
+    assert.deepEqual(overall.filter(r => r.네이버예약사업자ID).map(r => r.place_id).join(","), "100,101,102,103,105,106,107,108,109");
+    assert.equal(overall[4].네이버예약재고수집상태, "네이버예약 미노출");
+    assert.ok(!advertised.some(row => row.place_id === "900" && row.네이버예약사업자ID));
+  }
 });
 
 test("keyword search keeps the dedicated accommodation list even when the generic list has lodging", async () => {

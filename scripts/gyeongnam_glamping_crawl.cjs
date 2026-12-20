@@ -1243,14 +1243,18 @@ function pickNaverPlaceListKey(state, query, lodgingFallback = false) {
   });
 }
 
-function pickNaverAdKey(state, query, businessTypes = ["accommodation"]) {
+function matchingNaverAdKeys(state, query, businessTypes) {
   const keys = Object.keys(state.ROOT_QUERY || {});
-  return keys.find((key) => {
+  return keys.filter((key) => {
     if (!key.startsWith("adBusinesses(")) return false;
-    if (key.includes('"channel":"openingPlace"')) return false;
+    if (key.includes('"channel":"openingPlace"') || key.includes("filterOpening")) return false;
     const parsed = parseRootKey(key);
     return parsed?.input?.query === query && businessTypes.includes(parsed?.input?.businessType);
   });
+}
+
+function pickNaverAdKey(state, query, businessTypes = ["accommodation"]) {
+  return matchingNaverAdKeys(state, query, businessTypes)[0];
 }
 
 function asNumber(value) {
@@ -1365,25 +1369,23 @@ function addClusterFields(row, options = {}) {
 }
 
 function applyNaverAdClusters(naver, regionalRows) {
-  const adNames = new Set(naver.ads.map((row) => row.업체명).filter(Boolean));
-  const adIds = new Set(naver.ads.map((row) => row.place_id).filter(Boolean));
-  const overallNames = new Set(naver.overall.map((row) => row.업체명).filter(Boolean));
-  const overallIds = new Set(naver.overall.map((row) => row.place_id).filter(Boolean));
+  const adIds = new Set(naver.ads.map(row => row.place_id).filter(Boolean).map(String));
+  const overallIds = new Set(naver.overall.map(row => row.place_id).filter(Boolean).map(String));
 
   for (const row of naver.overall) {
-    const inAd = adNames.has(row.업체명) || adIds.has(row.place_id);
+    const inAd = adIds.has(String(row.place_id));
     row.광고집행클러스터 = inAd ? "광고+비광고 동시 노출" : "비광고 상위 노출";
     addClusterFields(row, { searchKeyword: NAVER_QUERY, searchCluster: province.short });
   }
 
   for (const row of naver.ads) {
-    const inOverall = overallNames.has(row.업체명) || overallIds.has(row.place_id);
+    const inOverall = overallIds.has(String(row.place_id));
     row.광고집행클러스터 = inOverall ? "광고+비광고 동시 노출" : "광고 집행";
     addClusterFields(row, { searchKeyword: NAVER_QUERY, searchCluster: province.short });
   }
 
   for (const row of regionalRows) {
-    const inAd = adNames.has(row.업체명) || adIds.has(row.place_id);
+    const inAd = adIds.has(String(row.place_id));
     row.광고집행클러스터 = inAd ? "광고+비광고 동시 노출" : "비광고 상위 노출";
     addClusterFields(row, { searchKeyword: row.검색키워드, searchCluster: row.지역 });
   }
@@ -1441,25 +1443,45 @@ function mapNaverItem(state, item, extras = {}) {
 
 const NAVER_LODGING_CATEGORY = /^(?:숙박(?:업|시설)?|숙소|글램핑(?:장)?|(?:오토)?캠핑장|(?:일반|자동차)?야영장|카라반(?:캠핑장)?|캐러밴|(?:관광)?펜션|풀빌라(?:펜션)?|(?:관광|비즈니스|부티크|가족)?호텔|리조트|콘도(?:미니엄)?|모텔|여관|여인숙|(?:농어촌)?민박|게스트하우스|호스텔|(?:한옥)?스테이|한옥숙박|생활숙박시설)$/u;
 
-function mapNaverLodgingPlaceList(state, refs, query) {
+function mapKeywordPlaces(state, refs, adRefs, query, genericList) {
   const placeIds = new Set();
   const rows = [];
+  const ads = [];
+  const adIds = new Set();
+  const resolve = ref => typeof ref?.__ref === "string" ? state[ref.__ref] : ref;
+  function addAd(item) {
+    const id = String(item?.id ?? "");
+    if (!/^[1-9]\d{0,19}$/.test(id) || adIds.has(id)) return;
+    adIds.add(id);
+    const roomImages = Array.isArray(item.roomImages) ? item.roomImages.filter(room => room?.__ref) : [];
+    ads.push(mapNaverItem(state, { ...item, id, roomImages }, {
+      query, ad_order: ads.length + 1, 구분: "광고",
+      ad_id: item.adId || "", ad_description: item.adDescription || ""
+    }));
+  }
+  for (const ref of adRefs) addAd(resolve(ref));
   for (const [index, ref] of refs.entries()) {
-    const item = typeof ref?.__ref === "string" ? state[ref.__ref] : ref;
-    if (!item || typeof item.name !== "string" || !item.name.trim() || item.adId || item.isAd === true || item.isAdvertisement === true) continue;
+    const item = resolve(ref);
+    if (!item) continue;
+    if (item.adId || item.isAd === true || item.isAdvertisement === true ||
+        ref.adId || ref.isAd === true || ref.isAdvertisement === true) {
+      addAd(item);
+      continue;
+    }
+    if (typeof item.name !== "string" || !item.name.trim()) continue;
     const id = String(item.id ?? "");
     if (!/^[1-9]\d{0,19}$/.test(id) || placeIds.has(id)) continue;
     // The leaf category is explicit provider evidence. A lodging word in the business name or a parent category is insufficient.
     const category = [item.category, item.categoryName].find(value => typeof value === "string" && value.trim()) || "";
     const leafCategory = category.split(/[>,/·]/u).at(-1).replace(/\s/gu, "");
-    if (!NAVER_LODGING_CATEGORY.test(leafCategory)) continue;
+    if (genericList && !NAVER_LODGING_CATEGORY.test(leafCategory)) continue;
     const roomImages = Array.isArray(item.roomImages) ? item.roomImages.filter(room => typeof room?.__ref === "string") : [];
     rows.push(mapNaverItem(state, { ...item, id, category, roomImages, hasBooking: item.hasBooking === true }, {
-      query, overall_rank: index + 1, 구분: "비광고",
+      query, overall_rank: rows.length + 1, provider_rank: index + 1, 구분: "비광고",
     }));
     placeIds.add(id);
   }
-  return rows;
+  return { overall: rows, ads };
 }
 
 async function getNaverState(query) {
@@ -1748,7 +1770,9 @@ async function enrichNaverRowsWithOtaObservation(rows) {
 
   for (const [placeId, placeRows] of groupedRows.entries()) {
     const eligible = placeRows.some((row) => {
-      const ranks = [asNumber(row.overall_rank), asNumber(row.ad_order), asNumber(row.순위)].filter(Boolean);
+      const ranks = province.isCompany
+        ? [asNumber(row.overall_rank), asNumber(row.ad_order), asNumber(row.순위)].filter(Boolean)
+        : [asNumber(row.overall_rank)].filter(Boolean);
       return TARGET_PLACE_ID ? String(row.place_id)===TARGET_PLACE_ID : ranks.some((rank) => rankInRanges(rank, DETAIL_RANK_RANGES));
     });
     if (COLLECTION_MODE === "fast") {
@@ -3276,7 +3300,7 @@ async function enrichNaverRowsWithBookingAvailability(rows) {
     const adRank = asNumber(row.ad_order);
     const detailEligible = COLLECTION_MODE !== "fast" && (TARGET_PLACE_ID ? String(row.place_id)===TARGET_PLACE_ID : (
       rankInRanges(overallRank, DETAIL_RANK_RANGES) ||
-      (!overallRank && rankInRanges(adRank, DETAIL_RANK_RANGES))
+      (province.isCompany && !overallRank && rankInRanges(adRank, DETAIL_RANK_RANGES))
     ));
     if (!alreadyKnown && COLLECTION_MODE === "fast") {
       row.네이버예약재고수집상태 = "미수집(빠른 순위 모드)";
@@ -3490,7 +3514,10 @@ async function collectNaverMain() {
     lastStatus = status;
     lastUrl = url;
     const searchKey = pickNaverSearchKey(state, query) || pickNaverPlaceListKey(state, query, !province.isCompany);
-    const adKey = pickNaverAdKey(state, query, province.isCompany ? ["accommodation", "place"] : ["accommodation"]);
+    const adTypes = ["accommodation", "place"];
+    const adKeys = province.isCompany ? [pickNaverAdKey(state, query, adTypes)].filter(Boolean)
+      : matchingNaverAdKeys(state, query, adTypes);
+    const adKey = adKeys[0];
     const isPlaceList = Boolean(searchKey && searchKey.startsWith("placeList("));
     const keywordPlaceList = isPlaceList && !province.isCompany;
     const attempt = {
@@ -3513,36 +3540,27 @@ async function collectNaverMain() {
     const overallRefs = searchResult
       ? (isPlaceList ? searchResult.businesses?.items || [] : searchResult.business?.items || [])
       : [];
-    const adRefs = adKey ? state.ROOT_QUERY[adKey].items || [] : [];
-
-    let overall = keywordPlaceList ? mapNaverLodgingPlaceList(state, overallRefs, query) : overallRefs.map((ref, index) => {
-      const item = state[ref.__ref];
-      return mapNaverItem(state, item, {
-        query,
-        overall_rank: index + 1,
-        구분: "비광고",
-      });
+    const adRefs = adKeys.flatMap(key => {
+      const items = state.ROOT_QUERY[key]?.items;
+      return Array.isArray(items) ? items : [];
     });
-
-    if (keywordPlaceList) {
+    let overall, ads;
+    if (!province.isCompany) {
+      ({ overall, ads } = mapKeywordPlaces(state, overallRefs, adRefs, query, isPlaceList));
       attempt.matched = overall.length;
       attempt.filteredOut = overallRefs.length - overall.length;
       attempt.requestedRankMatches = overall.filter(row => rankInRanges(row.overall_rank, DETAIL_RANK_RANGES)).length;
-      if (!overall.length) continue;
-    }
-
-    let ads = adRefs.map((ref, index) => {
-      const item = state[ref.__ref];
-      return mapNaverItem(state, item, {
-        query,
-        ad_order: index + 1,
-        구분: "광고",
-        ad_id: item.adId || "",
-        ad_description: item.adDescription || "",
+      if (keywordPlaceList && !overall.length) continue;
+    } else {
+      overall = overallRefs.map((ref, index) => mapNaverItem(state, state[ref.__ref], {
+        query, overall_rank: index + 1, 구분: "비광고"
+      }));
+      ads = adRefs.map((ref, index) => {
+        const item = state[ref.__ref];
+        return mapNaverItem(state, item, {
+          query, ad_order: index + 1, 구분: "광고", ad_id: item.adId || "", ad_description: item.adDescription || ""
+        });
       });
-    });
-
-    if (province.isCompany) {
       const beforeFilter = overall.length + ads.length;
       overall = TARGET_PLACE_ID ? filterTargetPlaceRows(overall,TARGET_PLACE_ID) : filterCompanyRows(overall, (row) => row.업체명);
       ads = TARGET_PLACE_ID ? filterTargetPlaceRows(ads,TARGET_PLACE_ID) : filterCompanyRows(ads, (row) => row.업체명);
@@ -3558,7 +3576,7 @@ async function collectNaverMain() {
       total: keywordPlaceList ? (Number.isSafeInteger(placeListTotal) && placeListTotal >= 0 ? placeListTotal : null)
         : (searchResult ? (isPlaceList ? placeListTotal || 0 : searchResult.business?.total || 0) : 0),
       scannedPlaceListRows: keywordPlaceList ? overallRefs.length : null,
-      adTotal: adKey ? state.ROOT_QUERY[adKey].total : 0,
+      adTotal: province.isCompany && adKey ? state.ROOT_QUERY[adKey].total : ads.length,
       overall,
       ads,
       usedQuery: query,
@@ -4438,6 +4456,7 @@ async function main() {
     "네이버분리확인",
     "query",
     "overall_rank",
+    "provider_rank",
     "구분",
     "place_id",
     "업체명",
@@ -4959,6 +4978,7 @@ async function main() {
     collectedAt: new Date().toISOString(),
     keyword: RAW_KEYWORD,
     keywordType: province.isCompany ? "company" : (province.isLocal ? "local" : "province"),
+    ...(!province.isCompany && { naverRankBasis: "organic-lodging-v1" }),
     searchMode: SEARCH_MODE,
     targetPlaceId: TARGET_PLACE_ID,
     searchModeLabel: SEARCH_MODE_LABEL,

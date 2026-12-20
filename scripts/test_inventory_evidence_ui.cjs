@@ -428,4 +428,15 @@ context.state.data.availability = {items:[displayed]}; context.renderCompanies()
 let cardHtml = context.els.companyList.innerHTML; assert.match(cardHtml,/<span>14일 예약 합계<\/span><strong>47객실<\/strong>/); assert.match(cardHtml,/has-no-day-use/); assert.doesNotMatch(cardHtml,/class="collection-dayuse-status"|객실·박|47박/);
 assert.ok(cardHtml.indexOf('class="mini-bars"') < cardHtml.indexOf("객실 수·예약 계산 기준"),"The graph appears before the separately folded calculation basis"); assert.doesNotMatch(cardHtml,/<details[^>]*\sopen(?:\s|>)/);
 displayed = {...inspected,rank:1,availabilityIndex:0}; context.renderCompanies(); cardHtml = context.els.companyList.innerHTML; assert.match(cardHtml,/데이유즈 있음 · 예약수량 미수집/); assert.doesNotMatch(cardHtml,/일부 자료 미확인|客室|[\u3040-\u30ff]/);
+displayed = {...inspected,name:"테스트 숙소",rank:9,providerRank:9,organicRank:2,inOrganicRange:true,alsoAdvertised:true,availabilityIndex:0};
+context.renderCompanies();
+assert.match(context.els.companyList.innerHTML,/<strong>테스트 숙소\(광고\)<\/strong>/);
+assert.match(context.els.companyList.innerHTML,/일반 2위 · 원래 위치 9위/);
+assert.equal(displayed.name,"테스트 숙소");
+context.inventoryLinked = ()=>false;
+displayed.alsoAdvertised = false;
+context.state.data.ranking = {rankBasis:"reconstructed"};
+context.renderCompanies();
+assert.doesNotMatch(context.els.companyList.innerHTML,/\(광고\)|data-open-company=/);
+assert.match(context.els.companyList.innerHTML,/미확보 · 당시 저장된 상세 자료 없음/);
 console.log("inventory UI: scope-aware lodging coverage, day-use presence/request/response states, compact mixed facilities, nested disclosures and immutable figures passed");

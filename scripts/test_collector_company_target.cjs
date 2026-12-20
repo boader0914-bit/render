@@ -15,12 +15,14 @@ test('actual company search selects only the approved ID even when another ident
   const rows=[{place_id:'456',업체명:'동명 업체',overall_rank:1},{place_id:'123',업체명:'이름이 변경된 업체',overall_rank:9}];
   const state={ROOT_QUERY:{'search':{business:{items:[{__ref:'a'},{__ref:'b'}],total:2}}},a:rows[0],b:rows[1]};
   const context={province:{isCompany:true},companySearchQueries:()=>['동명 업체'],RAW_KEYWORD:'동명 업체',NAVER_QUERY:'동명 업체',naverMainAttempts:[],getNaverState:async()=>({state,status:200,url:'https://example.invalid'}),pickNaverSearchKey:()=> 'search',pickNaverPlaceListKey:()=>'',pickNaverAdKey:()=>'',mapNaverItem:(_state,item)=>item,TARGET_PLACE_ID:'123',filterTargetPlaceRows,filterCompanyRows:()=>{throw Error('Name matching must not override a trusted target');},collectionFailure:()=>({})};
+  context.describeNaverSearchResponse=()=>({});
   vm.createContext(context);vm.runInContext(fn,context);const result=await context.collectNaverMain();assert.deepEqual(result.overall,[rows[1]]);assert.equal(result.overall[0].overall_rank,9,'preserve original search position');assert.equal(result.ads.length,0);
 });
 test('a missing target stops before any channel or reservation-detail calls',async()=>{
   const start=crawler.indexOf('async function main()'),end=crawler.indexOf('console.log(`Collection profile:',start);
   const prefix=crawler.slice(start,end)+'}';let calls=0;
   const context={fs:{mkdir:async()=>{}},OUTPUT_DIR:'unused',process:{env:{}},console:{log(){}},collectionPhase:'',TARGET_PLACE_ID:'123',assertCompanyTargetPresent,collectNaverMain:async()=>{calls++;return {status:200,overall:[{place_id:'456'}],ads:[]};}};
+  context.PLACE_DETAIL_REUSE_FILE="";
   vm.createContext(context);vm.runInContext(prefix,context);await assert.rejects(context.main(),{code:'COLLECTION_TARGET_PLACE_NOT_FOUND'});assert.equal(calls,1);
   assertCompanyTargetPresent({overall:[{place_id:'123'}]},'123');
 });

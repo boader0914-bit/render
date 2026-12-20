@@ -6299,7 +6299,7 @@ function rankedPlaceRows(data = {}) {
   const comparisonRanges = parseRankRanges(data?.run?.detailRankRanges, "1-50");
   const byIdentity = new Map();
   rankingItems.forEach((item, index) => {
-    const rank = Number(item?.overallRank || item?.rank || index + 1);
+    const rank = Number(item?.organicRank || item?.overallRank || item?.rank || index + 1);
     const identity = placeRankIdentity(item || {});
     if (!identity || !Number.isFinite(rank) || rank <= 0 || !rankIncludedInRanges(rank, comparisonRanges)) return;
     const row = {
@@ -16613,6 +16613,7 @@ function rankingRowBase(row = {}, fallbackRank = 0, source = "overall") {
     placeId,
     place_id: placeId,
     rank: rank || fallbackRank,
+    providerRank: numericField(row, ["provider_rank"]) || overallRank,
     overallRank,
     regionalRank,
     adRank,
@@ -16644,7 +16645,7 @@ function rankingRowBase(row = {}, fallbackRank = 0, source = "overall") {
   };
 }
 
-function summarizeRankingRows(overallRows = [], adRows = [], regionalRows = [], availability = {}) {
+function summarizeRankingRows(overallRows = [], adRows = [], regionalRows = [], availability = {}, manifest = {}) {
   const availabilityItems = availability.items || [];
   const availabilityByKey = new Map();
   availabilityItems.forEach((item, index) => {
@@ -16674,21 +16675,27 @@ function summarizeRankingRows(overallRows = [], adRows = [], regionalRows = [], 
     }
   }
 
-  const adByKey = new Map();
+  const adByPlace = new Map();
   for (const row of adRows) {
-    const key = availabilityPlaceKey(row);
+    const placeId = extractNaverPlaceId(row);
     const rank = numericField(row, ["ad_order"]);
-    if (key && rank) adByKey.set(key, { rank });
+    if (/^[1-9]\d{0,19}$/.test(placeId) && rank > 0) {
+      adByPlace.set(placeId, Math.min(rank, adByPlace.get(placeId) ?? Infinity));
+    }
   }
 
-  const sourceRows = overallRows.length ? overallRows : (regionalRows.length ? regionalRows : adRows);
-  const source = overallRows.length ? "overall" : (regionalRows.length ? "regional" : "ad");
+  const recordedOrganic = manifest.naverRankBasis === "organic-lodging-v1";
+  const legacyPlaces = manifest.searchMode === "keyword" && Array.isArray(manifest.naverAttemptedQueries)
+    && manifest.naverAttemptedQueries.some(attempt => attempt?.searchType === "placeList" && attempt.matched > 0);
+  const rankBasis = recordedOrganic ? "organic" : legacyPlaces ? "reconstructed" : "";
+  const source = overallRows.length || rankBasis ? "overall" : (regionalRows.length ? "regional" : "ad");
+  const sourceRows = source === "overall" ? overallRows : source === "regional" ? regionalRows : adRows;
   const items = sourceRows
     .map((row, index) => {
       const base = rankingRowBase(row, index + 1, source);
       const linked = availabilityByKey.get(base.sourceKey);
       const regional = regionalByKey.get(base.sourceKey);
-      const ad = adByKey.get(base.sourceKey);
+      const adRank = adByPlace.get(base.placeId);
       return {
         ...(linked?.item || {}),
         ...base,
@@ -16699,7 +16706,8 @@ function summarizeRankingRows(overallRows = [], adRows = [], regionalRows = [], 
         regionalRank: regional?.rank || base.regionalRank || null,
         regionalKeyword: regional?.keyword || "",
         regionalCluster: regional?.region || "",
-        adRank: ad?.rank || base.adRank || null,
+        adRank: adRank || base.adRank || null,
+        alsoAdvertised: source === "overall" && Boolean(adRank),
         naverCouponStatus: base.naverCouponStatus || linked?.item?.naverCouponStatus || "",
         naverCouponNames: base.naverCouponNames || linked?.item?.naverCouponNames || "",
         naverCouponChannel: base.naverCouponChannel || linked?.item?.naverCouponChannel || "",
@@ -16709,9 +16717,18 @@ function summarizeRankingRows(overallRows = [], adRows = [], regionalRows = [], 
     })
     .sort((a, b) => Number(a.rank || 9999) - Number(b.rank || 9999));
 
+  // Keep the original positions and links to historical inventory immutable.
+  if (rankBasis) {
+    const ranges = parseRankRanges(manifest.detailRankRanges, "");
+    items.forEach((item, index) => {
+      item.organicRank = recordedOrganic ? item.overallRank : index + 1;
+      item.inOrganicRange = rankIncludedInRanges(item.organicRank, ranges);
+    });
+  }
   return {
+    rankBasis,
     source: source === "overall" ? "naver_overall" : source === "regional" ? "naver_regional" : "naver_ad",
-    total: overallRows.length || regionalRows.length || adRows.length || 0,
+    total: items.length,
     inventoryLinkedCount: items.filter((item) => item.hasInventory).length,
     items
   };
@@ -18688,7 +18705,7 @@ async function loadRun(runId, options = {}) {
     productCoverage: manifest?.productCoverage || null,
     placeDetailOrigins: derivedUpdatesAllowed ? manifestPlaceDetailOrigins(manifest) : null
   });
-  const ranking = summarizeRankingRows(overallRows, adRows, regionalRows, availability);
+  const ranking = summarizeRankingRows(overallRows, adRows, regionalRows, availability, manifest);
   const demandStructure = buildDemandStructure({
     manifest,
     conditions,

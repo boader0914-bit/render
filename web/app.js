@@ -6958,13 +6958,23 @@ function renderPlaceRankReplayNotice() {
     return;
   }
   const range = run.detailRankRanges ? `${run.detailRankRanges}위` : "전체 저장 순위";
+  const basis = state.data?.ranking?.rankBasis;
+  let explanation = "이 회차에 저장된 네이버 플레이스 노출 순서입니다.";
+  if (basis) {
+    const inRange = items.filter(item => item.inOrganicRange);
+    const savedCount = inRange.filter(inventoryLinked).length;
+    const label = basis === "reconstructed" ? "저장된 숙박 목록으로 다시 매긴 일반 순위" : "광고 제외 일반 순위";
+    const coverage = inRange.length ? ` · ${range} 중 상세 자료 ${savedCount}/${inRange.length}곳` : "";
+    const adNote = items.some(item => item.alsoAdvertised) ? "(광고)는 같은 회차 광고에도 노출된 업체입니다." : "광고 중복을 확인할 수 있는 기록이 없습니다.";
+    explanation = `${label}${coverage}. ${adNote}`;
+  }
   els.placeRankReplayNotice.innerHTML = `
     <div>
       <span>STORED PLACE ORDER</span>
       <strong>플레이스 순서 다시 보기</strong>
       <small>${escapeHtml([run.keyword || run.label || "수집 결과", compactDateTime(run.updatedAt || run.collectedAt || ""), range, `${fmtNumber(items.length)}개`].filter(Boolean).join(" · "))}</small>
     </div>
-    <p>재수집 없이 이 회차에 저장된 네이버 플레이스 노출 순서를 그대로 표시합니다.</p>
+    <p>${escapeHtml(explanation)}</p>
     <button type="button" data-open-collection-archive>보관함</button>
   `;
 }
@@ -7063,7 +7073,7 @@ function b2bBoundaryProfile(item = {}) {
 
 function rankMetaChipRow(item = {}) {
   const chips = [
-    item.overallRank ? `전체 ${fmtNumber(item.overallRank)}위` : "",
+    item.organicRank ? `일반 ${fmtNumber(item.organicRank)}위` : item.overallRank ? `전체 ${fmtNumber(item.overallRank)}위` : "",
     item.regionalRank ? `지역 ${fmtNumber(item.regionalRank)}위` : "",
     item.adRank ? `광고 ${fmtNumber(item.adRank)}위` : "",
     item.hasInventory ? "재고 분석 완료" : "재고 미수집",
@@ -7074,7 +7084,7 @@ function rankMetaChipRow(item = {}) {
 
 function placeRankChangeForItem(item = {}) {
   if (!isAdminRole()) return null;
-  const rank = Number(item.overallRank || item.rank || 0);
+  const rank = Number(item.organicRank || item.overallRank || item.rank || 0);
   const name = String(item.name || item.companyName || "").trim();
   if (!name || !Number.isFinite(rank) || rank <= 0) return null;
   return (state.data?.rankComparison?.changes || []).find((change) =>
@@ -7111,9 +7121,12 @@ function renderCompanies() {
     const insight = companyRankInsight(item, index + 1);
     const publicMode = !isAdminRole();
     const stockStatus = item.bookingStatus || (linked ? "예약 수량 수집" : "예약 수량 미수집");
+    const missingReason = ranking.rankBasis === "reconstructed" && item.inOrganicRange && !linked
+      ? "당시 저장된 상세 자료 없음" : stockStatus;
     const placeChange = placeRankChangeForItem(item);
     const placeChangeView = placeChange ? placeRankChangeView(placeChange) : null;
-    const displayRank = item.rank || index + 1;
+    const displayRank = (!publicMode && item.organicRank) || item.rank || index + 1;
+    const adLabel = !publicMode && item.alsoAdvertised ? "(광고)" : "";
     return `
       <article class="company-card company-card-compact ${publicMode ? "b2b-public-company" : ""} ${linked ? "" : "rank-only"} ${escapeHtml(insight.tone)}" data-company-index="${index}">
         <div class="company-main">
@@ -7122,7 +7135,9 @@ function renderCompanies() {
             ${placeChangeView ? `<em class="company-rank-change ${escapeHtml(placeChangeView.tone)}" title="${escapeHtml(placeChangeView.detail)}" aria-label="${escapeHtml(`${placeChangeView.detail} · ${placeChangeView.label}`)}">${escapeHtml(placeChangeView.label)}</em>` : ""}
           </div>
           <div class="company-title">
-            <strong>${escapeHtml(item.name || "업체명 확인")}</strong>
+            <strong>${escapeHtml(item.name || "업체명 확인")}${adLabel}</strong>
+            ${!publicMode && item.organicRank ? `<small>일반 ${fmtNumber(displayRank)}위 · 원래 위치 ${fmtNumber(item.providerRank)}위</small>` : ""}
+            ${!publicMode && item.inOrganicRange && !linked ? `<small>미확보 · ${escapeHtml(missingReason)}</small>` : ""}
             <small>${escapeHtml(categoryText(item))}</small>
             <small class="company-compact-location">${escapeHtml(itemLocationLine(item))}</small>
           </div>
@@ -7137,7 +7152,7 @@ function renderCompanies() {
         <div class="company-action">
           ${linked
             ? `<button class="more-button" type="button" data-open-company="${Number(item.availabilityIndex)}" aria-label="${escapeHtml(`${item.name || "업체"} 상세 보기`)}">상세 보기</button>`
-            : `<button class="more-button" type="button" disabled title="${escapeHtml(stockStatus)}">상세 없음</button>`}
+            : `<button class="more-button" type="button" disabled title="${escapeHtml(missingReason)}">상세 없음</button>`}
           ${companyEditShortcutHtml(item)}
         </div>
         ${sheetDisclosure("수집 근거와 판매 흐름", linked ? `${fmtNumber(bookingGraphRows(item).filter((row) => !row.missing).length)}일 · 펼쳐 보기` : "순위 수집 정보", `
