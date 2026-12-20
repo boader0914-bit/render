@@ -17,6 +17,7 @@ const { placeDetailScope, validatePlaceDetailInput, validateBookingResult,
 const COLLECTION_STARTED_AT = new Date().toISOString();
 let collectionPhase = "setup";
 const naverMainAttempts = [];
+let naverSearchAudit = null;
 const productCoverage = createProductCoverage();
 const SCHEDULED_COLLECTION = process.env.SCHEDULED_COLLECTION === "1";
 const WORKER_COLLECTION = process.env.COLLECTOR_WORKER_RUNTIME === "1";
@@ -818,9 +819,8 @@ const EXACT_LODGING_QUERY = LODGING_QUERY_PLAN.exactQuery;
 const QUERY = IS_BROAD_LODGING_SEARCH || LODGING_QUERY_PLAN.preserveRaw
   ? EXACT_LODGING_QUERY
   : (province.mainQuery || (province.isCompany ? RAW_KEYWORD.trim() : (province.isLocal ? EXACT_LODGING_QUERY : `${province.short} ${RAW_KEYWORD_SUFFIX}`)));
-const NAVER_QUERY = IS_BROAD_LODGING_SEARCH || LODGING_QUERY_PLAN.preserveRaw
-  ? EXACT_LODGING_QUERY
-  : (province.naverQuery || (province.isCompany ? QUERY : (province.isLocal ? QUERY : `${province.full} ${RAW_KEYWORD_SUFFIX}`)));
+// Preserve the submitted Naver keyword. Region aliases are for classification only.
+const NAVER_QUERY = province.isCompany ? QUERY : RAW_KEYWORD.trim();
 const DDNAYO_QUERY_EXACT = IS_BROAD_LODGING_SEARCH || LODGING_QUERY_PLAN.preserveRaw
   ? EXACT_LODGING_QUERY
   : (province.ddnayoQuery || (province.isCompany ? QUERY : EXACT_LODGING_QUERY));
@@ -1444,6 +1444,7 @@ function mapNaverItem(state, item, extras = {}) {
 const NAVER_LODGING_CATEGORY = /^(?:숙박(?:업|시설)?|숙소|글램핑(?:장)?|(?:오토)?캠핑장|(?:일반|자동차)?야영장|카라반(?:캠핑장)?|캐러밴|(?:관광)?펜션|풀빌라(?:펜션)?|(?:관광|비즈니스|부티크|가족)?호텔|리조트|콘도(?:미니엄)?|모텔|여관|여인숙|(?:농어촌)?민박|게스트하우스|호스텔|(?:한옥)?스테이|한옥숙박|생활숙박시설)$/u;
 
 function mapKeywordPlaces(state, refs, adRefs, query, genericList) {
+  const entries = [];
   const placeIds = new Set();
   const rows = [];
   const ads = [];
@@ -1459,29 +1460,44 @@ function mapKeywordPlaces(state, refs, adRefs, query, genericList) {
       ad_id: item.adId || "", ad_description: item.adDescription || ""
     }));
   }
-  for (const ref of adRefs) addAd(resolve(ref));
-  for (const [index, ref] of refs.entries()) {
+  function record(ref, index, source) {
     const item = resolve(ref);
-    if (!item) continue;
-    if (item.adId || item.isAd === true || item.isAdvertisement === true ||
-        ref.adId || ref.isAd === true || ref.isAdvertisement === true) {
-      addAd(item);
-      continue;
-    }
-    if (typeof item.name !== "string" || !item.name.trim()) continue;
-    const id = String(item.id ?? "");
-    if (!/^[1-9]\d{0,19}$/.test(id) || placeIds.has(id)) continue;
-    // The leaf category is explicit provider evidence. A lodging word in the business name or a parent category is insufficient.
-    const category = [item.category, item.categoryName].find(value => typeof value === "string" && value.trim()) || "";
+    const id = String(item?.id ?? "");
+    const validId = /^[1-9]\d{0,19}$/.test(id);
+    const marked = source === "ads" || [ref,item].some(v => v?.adId || v?.isAd === true || v?.isAdvertisement === true);
+    const name = typeof item?.name === "string" ? item.name.trim() : "";
+    const category = [item?.category, item?.categoryName].find(value => typeof value === "string" && value.trim()) || "";
     const leafCategory = category.split(/[>,/·]/u).at(-1).replace(/\s/gu, "");
-    if (genericList && !NAVER_LODGING_CATEGORY.test(leafCategory)) continue;
+    // Only public listing fields. Do not retain arbitrary Apollo objects, URLs or ad payloads.
+    const entry = { source, position:index + 1, placeId:validId ? id : null, name:name.slice(0,200),
+      category:category.slice(0,120), isAd:marked ? true : item ? false : null,
+      organicRank:null, exclusion:null };
+    entries.push(entry);
+    if (marked && item) addAd(item);
+    if (!item) entry.exclusion = "missing_item";
+    else if (marked) entry.exclusion = "ad";
+    else if (!name) entry.exclusion = "missing_name";
+    else if (!validId) entry.exclusion = "invalid_id";
+    else if (placeIds.has(id)) entry.exclusion = "duplicate";
+    else if (genericList && !leafCategory) entry.exclusion = "missing_category";
+    else if (genericList && !NAVER_LODGING_CATEGORY.test(leafCategory)) entry.exclusion = "category_unmatched";
+    if (entry.exclusion) return;
+    entry.organicRank = rows.length + 1;
     const roomImages = Array.isArray(item.roomImages) ? item.roomImages.filter(room => typeof room?.__ref === "string") : [];
     rows.push(mapNaverItem(state, { ...item, id, category, roomImages, hasBooking: item.hasBooking === true }, {
       query, overall_rank: rows.length + 1, provider_rank: index + 1, 구분: "비광고",
     }));
     placeIds.add(id);
   }
-  return { overall: rows, ads };
+  for (const [index,ref] of adRefs.entries()) record(ref,index,"ads");
+  for (const [index,ref] of refs.entries()) record(ref,index,"main");
+  for (const entry of entries) {
+    entry.alsoAdvertised = Boolean(entry.organicRank && adIds.has(entry.placeId));
+  }
+  const audit = { version:1, query, list:genericList ? "placeList" : "accommodationSearch",
+    mainCount:refs.length, adListCount:adRefs.length, organicCount:rows.length,
+    excludedCount:refs.length - rows.length, entries };
+  return { overall: rows, ads, audit };
 }
 
 async function getNaverState(query) {
@@ -3546,7 +3562,7 @@ async function collectNaverMain() {
     });
     let overall, ads;
     if (!province.isCompany) {
-      ({ overall, ads } = mapKeywordPlaces(state, overallRefs, adRefs, query, isPlaceList));
+      ({ overall, ads, audit:naverSearchAudit } = mapKeywordPlaces(state, overallRefs, adRefs, query, isPlaceList));
       attempt.matched = overall.length;
       attempt.filteredOut = overallRefs.length - overall.length;
       attempt.requestedRankMatches = overall.filter(row => rankInRanges(row.overall_rank, DETAIL_RANK_RANGES)).length;
@@ -5050,10 +5066,12 @@ async function main() {
   };
   addCollectionDiagnostics(manifest);
   await fs.writeFile(path.join(OUTPUT_DIR, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
-  console.log(JSON.stringify(manifest, null, 2));
+  // Keep the per-position list in the saved receipt, out of service logs.
+  console.log(JSON.stringify({ ...manifest, naverSearchAudit:undefined }, null, 2));
 }
 
 function addCollectionDiagnostics(manifest) {
+  if (naverSearchAudit) manifest.naverSearchAudit = naverSearchAudit;
   Object.assign(manifest, {
     schemaVersion: 2,
     dayUseMode: DAY_USE_MODE,

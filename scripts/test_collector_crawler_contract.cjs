@@ -32,7 +32,7 @@ function harness(options = {}) {
     setTimeout, clearTimeout, URL, Response, TextDecoder, Buffer,
     require: name => {
       if (name === "node:fs/promises") return fsMock;
-      if (name === "xlsx") return {};
+      if (name === "xlsx") return {utils:{aoa_to_sheet:()=>({}),book_new:()=>({}),book_append_sheet(){}}, writeFile(){}};
       return require(name);
     },
   };
@@ -913,7 +913,7 @@ test("company search reads a placeList response and excludes unrelated companies
 });
 
 test("keyword search assigns consecutive lodging ranks and retains the original list positions", async () => {
-  const query = "가평 글램핑";
+  const query = "가평글램핑";
   const listKey = (input) => `placeList(${JSON.stringify({ input })})`;
   const refs = ["cafe", "camp", "duplicate", "retail", "broken", "advertisement", "pension", "badId", "unknown"].map(__ref => ({ __ref }));
   const state = { ROOT_QUERY: {
@@ -944,11 +944,54 @@ test("keyword search assigns consecutive lodging ranks and retains the original 
   assert.equal(attempt.searchType, "placeList");
   assert.equal(attempt.matched, 2);
   assert.equal(attempt.filteredOut, 7);
+  const receipt = { counts:{} };
+  crawler.addCollectionDiagnostics(receipt);
+  assert.deepEqual(Array.from(receipt.naverSearchAudit.entries,r=>r.exclusion),[
+    "category_unmatched",null,"duplicate","category_unmatched","missing_item","ad",null,"invalid_id","missing_category"
+  ]);
   assert.equal(attempt.requestedRankMatches, 1);
   assert.equal(attempt.responseShape.families.placeList.selected.businessesItems.count, 9);
   assert.equal((await crawler.enrichNaverRowsWithBookingAvailability(result.overall)).collected, 1);
   assert.equal(result.overall[0].네이버예약사업자ID, "101");
   assert.equal(calls, 1);
+});
+
+test("fast keyword receipt preserves all 50 search positions and separate ad occurrences in one request", async () => {
+  for (const query of ["경남글램핑","경남 글램핑"]) {
+    const items = Array.from({length:50},(_,i)=>({id:String(100+i),name:"숙소"+i,category:"펜션",
+      hasBooking:true, tracking:"private-example-trace"}));
+    items[0].isAd=true;
+    items[1].category="마트";
+    items[2]={__ref:"no-item"};
+    items[3].name="";
+    items[49]=items[4];
+    const key=(type,input)=>type+"("+JSON.stringify({input})+")";
+    const state={ROOT_QUERY:{
+      [key("placeList",{query,display:50})]:{businesses:{items,total:800}},
+      [key("adBusinesses",{query,businessType:"place"})]:{items:[items[4],items[4]]}
+    }};
+    const urls=[];
+    const crawler=harness({keyword:query,runMainFailure:true, readdir:async()=>[],
+      env:{COLLECTOR_WEB_RUNTIME:"1",SEARCH_MODE:"keyword",COLLECTION_MODE:"fast",COLLECTION_PURPOSE:"basic_db"},
+      fetchImpl:async url=>{urls.push(String(url)); return new Response("window.__APOLLO_STATE__ = "+JSON.stringify(state)+";");}});
+    await crawler.completion;
+    assert.deepEqual(urls.map(url=>new URL(url).searchParams.get("query")),[query]);
+    const receipt=JSON.parse([...crawler.writes].find(([f])=>path.basename(f)==="manifest.json")[1]);
+    assert.ok(!receipt.collectionFailed,JSON.stringify(receipt.collectionFailure));
+    assert.equal(receipt.naverKeyword,query);
+    const audit=receipt.naverSearchAudit;
+    assert.equal(audit.entries.length,52);
+    assert.equal(audit.organicCount,45);
+    assert.equal(audit.excludedCount,5);
+    assert.equal(audit.adListCount,2);
+    const main=audit.entries.filter(e=>e.source==="main");
+    assert.deepEqual(main.map(e=>e.position),Array.from({length:50},(_,i)=>i+1));
+    assert.equal(main[4].alsoAdvertised,true);
+    assert.equal(main[4].organicRank,1);
+    assert.equal(main[49].exclusion,"duplicate");
+    assert.doesNotMatch(JSON.stringify(audit),/private-example-trace|no-item/);
+    assert.equal(receipt.counts.naverBookingStockChecked,0);
+  }
 });
 
 test("keyword detail uses only eligible organic positions even with inline and separate ads", async () => {
@@ -983,7 +1026,7 @@ test("keyword detail uses only eligible organic positions even with inline and s
 });
 
 test("keyword search keeps the dedicated accommodation list even when the generic list has lodging", async () => {
-  const query = "가평 글램핑";
+  const query = "가평글램핑";
   const input = JSON.stringify({ input:{ query, display:50 } });
   const state = { ROOT_QUERY: {
     [`placeList(${input})`]: { businesses:{ items:[{ __ref:"camp" }], total:1 } },
@@ -1018,8 +1061,8 @@ test("actual first-search failures retain safe codes, stage, HTTP status and reg
 });
 
 test("search response shape distinguishes empty, populated and alternate organic item paths", async () => {
-  const organicKey = 'accommodationSearch({"input":{"query":"가평 글램핑","display":50}})';
-  const adsKey = 'adBusinesses({"input":{"query":"가평 글램핑","businessType":"accommodation"}})';
+  const organicKey = 'accommodationSearch({"input":{"query":"가평글램핑","display":50}})';
+  const adsKey = 'adBusinesses({"input":{"query":"가평글램핑","businessType":"accommodation"}})';
   const ad = { id:"2", name:"fixture-private-ad" };
   const organic = { id:"1", name:"fixture-private-organic" };
   for (const [business, businesses, expectedState, expectedCount] of [
@@ -1046,7 +1089,7 @@ test("search response shape distinguishes empty, populated and alternate organic
 });
 
 test("failed keyword search records other list structures without persisting unknown keys or item data", async () => {
-  const query = "가평 글램핑";
+  const query = "가평글램핑";
   const listKey = (name, input) => `${name}(${JSON.stringify({ input })})`;
   const rows = { items: [{ __ref:"fixture-private-reference" }] };
   const state = { ROOT_QUERY: {

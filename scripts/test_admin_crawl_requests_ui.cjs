@@ -49,6 +49,20 @@ test("final receipt requires complete quality and a run ID before claiming succe
   assert.equal(c.adminCrawlRequestOutcome({ status: "reused", result: { runId: "run", collectionQuality: { status: "complete" } } }).success, true);
 });
 
+test("list-only web request explicitly disables detail and broad search cannot upgrade to precision", async()=>{
+  const ui=harness();
+  ui.nodes.crawlWorkerKey.value="web";
+  ui.context.regionalLodgingSearchIntent=()=>({kind:"broad_lodging"});
+  await assert.rejects(ui.context.submitCrawl({preventDefault(){}},true),/일반 지역/);
+  assert.equal(ui.calls.length,0);
+  ui.context.regionalLodgingSearchIntent=()=>({kind:"regional"});
+  await ui.context.submitCrawl({preventDefault(){}},true);
+  const payload=JSON.parse(ui.calls.find(c=>c.url.startsWith("/api/crawl?")).options.body);
+  assert.equal(payload.collectionMode,"fast");
+  assert.equal(payload.detailRankRanges,"없음");
+  assert.equal(payload.bookingRangeDays,1);
+});
+
 test("accepted collection frees the worker selector and sends its selected role through async API", async () => {
   const ui = harness();
   await ui.context.submitCrawl({ preventDefault() {} });

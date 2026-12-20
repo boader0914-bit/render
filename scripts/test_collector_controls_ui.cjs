@@ -443,7 +443,8 @@ test("execution mode labels follow the local choice without saving, activating o
   const values = key => Object.fromEntries(Object.keys(defaultDraft()).filter(name => name !== "execution").map(name => [name, ui.input(key, name).type === "checkbox" ? ui.input(key, name).checked : ui.input(key, name).value]));
   const webBefore = values("web"), manualBefore = values("manual");
   const modeCopy = () => text(descendants(ui.card("web")).find(node => node.className === "collector-execution-kind"));
-  assert.deepEqual(ui.input("web", "execution").children.map(option => option.value), ["now", "schedule"]);
+  assert.deepEqual(ui.input("web", "execution").children.map(option => option.value), ["now", "schedule", "rank"]);
+  assert.deepEqual(ui.input("manual", "execution").children.map(option => option.value), ["now", "schedule"]);
   assert.deepEqual(ui.input("web", "repeat").children.map(option => option.value), ["once", "daily", "weekdays"]);
   await ui.set("web", "execution", "now"); assert.match(modeCopy(), /직접수집 · 지금 한 번/); assert.match(modeCopy(), /정기 공동 순환예약은 변경하지 않습니다/);
   await ui.set("web", "execution", "schedule"); assert.match(modeCopy(), /워커별 개별 예약수집/); assert.match(modeCopy(), /반복 조건/); assert.doesNotMatch(modeCopy(), /지금 한 번/);
@@ -691,6 +692,23 @@ test("saved reservations open as a folded summary and toggling never changes the
   assert.equal(ui.input("manual", "time").value, "14:00");
 });
 
+test("web list-only lookup takes one keyword, ignores detail settings and never changes reservations",async()=>{
+  const ui=await mockUi();
+  await ui.set("web","execution","rank");
+  await ui.set("web","keywords","경남글램핑\n포천글램핑");
+  await ui.form("web").event("submit");
+  assert.equal(ui.submissions.length,0);
+  await ui.set("web","keywords","경남글램핑");
+  await ui.form("web").event("submit");
+  await until(()=>ui.submissions.length===1);
+  assert.equal(ui.submissions[0].rankOnly,true);
+  assert.equal(ui.submissions[0].keyword,"경남글램핑");
+  assert.equal(ui.submissions[0].bookingRangeDays,1);
+  assert.ok(ui.calls.every(c=>c.method==="GET"));
+  await ui.set("web","execution","now");
+  assert.equal(ui.input("web","ranks").disabled,false);
+});
+
 test("invalid fields reveal their folded section and progress remains above common fields", async () => {
   const ui = await mockUi();
   await ui.set("manual", "execution", "schedule");
@@ -705,8 +723,9 @@ test("invalid fields reveal their folded section and progress remains above comm
   const commonIndex = form.children.findIndex(el => el.className === "collector-common-fields");
   assert.ok(commonIndex > form.children.findIndex(el => el.className === "collector-live-progress"));
   assert.ok(commonIndex > form.children.findIndex(el => el.className === "collector-card-status"));
-  assert.equal(form.children.at(-1).className, "collector-card-footer");
-  const footer = form.children.at(-1);
+  assert.equal(form.children.at(-1).className, "collector-worker-recovery");
+  const footer = form.children.at(-2);
+  assert.equal(footer.className, "collector-card-footer");
   assert.equal(footer.children[0].className, "collector-card-actions");
   assert.equal(footer.children.at(-1).className, "collector-last-result");
   await ui.set("manual", "execution", "now");

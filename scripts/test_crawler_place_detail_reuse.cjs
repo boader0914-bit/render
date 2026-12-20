@@ -151,7 +151,7 @@ test("another keyword and worker reuse booking data while fresh ranking and actu
   const row = ranking.overall[1], duplicateAd = { ...row, ad_order: 1 };
   const booking = await crawler.enrichNaverRowsWithBookingAvailability([row, duplicateAd]);
   assert.equal(row.overall_rank, 2); assert.equal(duplicateAd.ad_order, 1);
-  assert.equal(row.query, "포천 글램핑"); assert.equal(row.업체명, "현재 검색 업체 456");
+  assert.equal(row.query, "포천글램핑"); assert.equal(row.업체명, "현재 검색 업체 456");
   assert.equal(booking.collected, 1); assert.equal(booking.successful, 1);
   assert.equal(crawler.calls.length, 1); assert.equal(crawler.calls[0].operation, "rank");
   const d = crawler.diagnostics();

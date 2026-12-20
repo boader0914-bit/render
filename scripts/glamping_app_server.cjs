@@ -18706,6 +18706,9 @@ async function loadRun(runId, options = {}) {
     placeDetailOrigins: derivedUpdatesAllowed ? manifestPlaceDetailOrigins(manifest) : null
   });
   const ranking = summarizeRankingRows(overallRows, adRows, regionalRows, availability, manifest);
+  if (options.includeSearchAudit && manifest?.naverSearchAudit?.version === 1) {
+    ranking.searchAudit = manifest.naverSearchAudit;
+  }
   const demandStructure = buildDemandStructure({
     manifest,
     conditions,
@@ -20964,7 +20967,7 @@ async function route(req, res) {
       }
       const runId = decodeURIComponent(reqUrl.pathname.replace("/api/runs/", ""));
       const postprocess = await collectionPostprocessQueue.status({ runId }).catch(() => ({ state: "unavailable" }));
-      const data = await loadRun(runId, { includeRankComparison: true,
+      const data = await loadRun(runId, { includeRankComparison: true, includeSearchAudit:true,
         ...(postprocess ? { skipTraffic: true, skipCompanyMaster: true, applyCompanyMaster: true, skipHistoryBackfill: true } : {}) });
       if (data && postprocess) data.postprocess = postprocess;
       return data ? send(res, 200, publicRunForRole(data, session.role)) : notFound(res);

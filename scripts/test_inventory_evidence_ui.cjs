@@ -420,6 +420,14 @@ const mixedConflict = context.roomCapacityReviewPresentation({...mixedOnly,reaso
 assert.match(inspectedHtml,/<details class="sheet-disclosure collection-calculation-disclosure"><summary><span>객실 수·예약 계산 기준<\/span>/); assert.doesNotMatch(inspectedHtml,/<details[^>]*\sopen(?:\s|>)/);
 
 // Exercise the actual result renderer with lightweight surrounding services.
+vm.runInContext(source.match(/^function searchAuditHtml\([^]*?^}/m)[0],context);
+const sampleAudit = {version:1, query:"경남글램핑", mainCount:2, organicCount:1, excludedCount:1, adListCount:0,
+  entries:[{position:1,name:"<img>",isAd:true,exclusion:"ad"},{position:2,name:"숙소",alsoAdvertised:true,organicRank:1}]};
+assert.doesNotMatch(context.searchAuditHtml(sampleAudit),/<img>/);
+assert.match(context.searchAuditHtml(sampleAudit),/숙소\(광고\)/);
+context.isAdminRole=()=>false;
+assert.equal(context.searchAuditHtml(sampleAudit),"");
+context.isAdminRole=()=>true;
 vm.runInContext(source.match(/^function renderCompanies\([^]*?^}/m)[0],context);
 context.els = {rankCount:{textContent:""},companyList:{innerHTML:""}};
 let displayed = {...absent,rank:1,availabilityIndex:0};

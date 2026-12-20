@@ -479,7 +479,11 @@
     grid.append(field(card, "period", "조회할 숙박일", "select", { choices: [["1", "수집 당일"], ["7", "수집일부터 7일"], ["14", "수집일부터 14일"], ["21", "수집일부터 21일"], ["31", "수집일부터 31일"], ["custom", "날짜 직접 지정"]] }), field(card, "ranks", "수집 순위", "text", { maxLength: 150, placeholder: "예: 1-20", required: true }));
     grid.append(field(card, "purpose", "수집 종류", "select", { choices: [["basic_db", "기본수집"], ["revenue_detail", "상세수집"]] }), field(card, "dayUseMode", "데이유즈", "select", { choices: [["inspect", "유무확인"], ["lodging_only", "숙박만"], ["detail", "상세수집"]] }));
     common.append(grid);
-    const execution = node("div", "", "collector-execution-field"); execution.append(field(card, "execution", "실행 방식", "select", { choices: [["now", "직접수집 · 즉시"], ["schedule", "개별 예약수집"]] })); common.append(execution); card.form.append(common);
+    const choices = [["now", "직접수집 · 즉시"], ["schedule", "개별 예약수집"]];
+    if (key === "web") choices.push(["rank", "검색 목록만 · 1회"]);
+    const execution = node("div", "", "collector-execution-field");
+    execution.append(field(card, "execution", "실행 방식", "select", { choices }));
+    common.append(execution); card.form.append(common);
     card.customDates = node("div", "", "collector-settings-grid collector-custom-dates"); card.customDates.append(field(card, "checkIn", "숙박 시작일", "date"), field(card, "checkOut", "숙박 종료일 · 포함", "date")); card.form.append(card.customDates);
     card.reservation = node("details", "", "collector-reservation");
     const reservationHeading = node("summary", "", "collector-reservation-summary"), reservationCopy = node("span");
@@ -509,11 +513,13 @@
   }
   function syncCard(card) {
     const v = values(card), custom = v.period === "custom", reservation = v.execution === "schedule";
-    card.executionTitle.textContent = reservation ? "워커별 개별 예약수집" : "직접수집 · 지금 한 번";
+    const rankOnly = card.key === "web" && v.execution === "rank";
+    card.executionTitle.textContent = reservation ? "워커별 개별 예약수집" : rankOnly ? "검색 목록만 · 1회" : "직접수집 · 지금 한 번";
     card.executionCopy.textContent = reservation
       ? "선택한 워커에 등록하는 별도 예약입니다. 반복 조건을 따르며, 정기 공동 순환예약과 구분해 관리합니다."
       : "입력한 키워드를 순서대로 한 번씩 요청합니다. 기존 자료 재사용·호출 한도·보호 검사를 적용하며 정기 공동 순환예약은 변경하지 않습니다.";
     const retired = retirement(card);
+    if (rankOnly) card.executionCopy.textContent = "키워드 하나의 첫 검색 목록과 광고 표시·제외 사유를 저장합니다. 객실·가격·예약 상세는 조회하지 않습니다.";
     // Wait for server identity before showing an execution lane. Retired lanes
     // remain available only in historical result filters, never as new choices.
     const known = Boolean((workerData || lastWorkerData)?.workers?.some(item => item.workerKey === card.key) || schedules[card.key]);
@@ -538,6 +544,15 @@
     const keyword = keywordLines(v.keywords); const date = custom ? `${v.checkIn || "시작일"} ~ ${v.checkOut || "종료일"}` : `${v.period}일`;
     card.summary.textContent = `${reservation ? "개별 예약수집" : "직접수집"} · ${keyword[0] || "키워드 미입력"}${keyword.length > 1 ? ` 외 ${keyword.length - 1}개` : ""} · ${date} · ${v.purpose === "basic_db" ? "기본" : "상세"}`;
     let plan = null, intervalError = "";
+    if (rankOnly) {
+      card.summary.textContent = "목록만 · " + (keyword[0] || "키워드 미입력");
+      card.detailHint.textContent = "숙박일·상세 순위·상품 조건은 적용하지 않습니다.";
+    }
+    for (const name of ["period","ranks","purpose","dayUseMode","checkIn","checkOut"]) {
+      card.fields[name].hidden = rankOnly || (["checkIn","checkOut"].includes(name) && !custom);
+      card.inputs[name].disabled = rankOnly;
+    }
+    card.customDates.hidden = rankOnly || !custom;
     try { plan = keywordSchedule(v); } catch (error) { intervalError = error.message; }
     const expiredDraft = scheduleStartError(v), reservationError = expiredDraft || intervalError;
     card.keywordSchedule.hidden = !plan?.items.length;
@@ -549,7 +564,7 @@
     card.submit.disabled = card.busy || !availability.ready || (reservation && (!schedule?.config || Boolean(reservationError)));
     card.submit.title = !availability.ready ? availability.reason : reservation ? reservationError : "";
     const reservationLabel = v.repeat === "once" ? `${v.firstDate.slice(5).replace("-", "/")} ${v.time}` : `${v.repeat === "weekdays" ? "평일" : "매일"} ${v.time}`;
-    card.submit.textContent = card.busy ? "처리 중…" : reservation ? `${reservationLabel} ${schedule?.config?.enabled ? "예약 변경" : "예약 등록"}` : "지금 수집";
+    card.submit.textContent = card.busy ? "처리 중…" : reservation ? `${reservationLabel} ${schedule?.config?.enabled ? "예약 변경" : "예약 등록"}` : rankOnly ? "목록만 조회" : "지금 수집";
     card.save.hidden = !reservation; card.save.disabled = card.busy || !schedule?.config || Boolean(intervalError);
     card.pause.hidden = !schedule?.config?.enabled; card.pause.disabled = card.busy;
     card.next.textContent = schedule?.enabled && schedule.nextRunAt ? `다음 예약 ${formatTime(schedule.nextRunAt)}` : schedule?.enabled ? "예약 켜짐 · 다음 실행 확인 필요" : "예약 꺼짐";
@@ -689,7 +704,12 @@
   }
   async function runNow(card) {
     if (retirement(card).retired) throw new Error(retirement(card).reason);
-    const v = values(card), keywords = keywordLines(v.keywords), dates = collectionDates(v);
+    const v = values(card), keywords = keywordLines(v.keywords);
+    if (v.execution === "rank") {
+      if (card.key !== "web" || v.searchMode !== "keyword" || keywords.length !== 1) throw new Error("중앙 웹에서 검색 키워드 하나만 입력하세요.");
+      Object.assign(v, {period:"1", ranks:"1-1", purpose:"basic_db", dayUseMode:"inspect"});
+    }
+    const dates = collectionDates(v);
     if (!keywords.length || keywords.length > 100 || keywords.some(keyword => keyword.length > 160 || /[\x00-\x1f\x7f]/.test(keyword))) throw new Error("키워드를 한 줄에 하나씩 최대 100개 입력하세요.");
     // Share validation with reservations without requiring a future execution date for immediate work.
     scheduleConfig({ ...v, firstDate: todayKst(), time: "14:00", keywordIntervalMinutes: 0, dateMode: "fixed", ...dates, days: dates.bookingDays });
@@ -697,7 +717,7 @@
     let accepted = 0;
     for (const keyword of keywords) {
       if (!workerAvailability(workerData, card.key).ready) throw new Error(workerAvailability(workerData, card.key).reason);
-      const receipt = await new Promise((resolve, reject) => window.dispatchEvent(new CustomEvent("collector:submit-card", { detail: { input: { workerKey: card.key, keyword, searchMode: v.searchMode, checkIn: dates.checkIn, checkOut: dates.bookingDays === 1 ? addDays(dates.checkIn, 1) : dates.checkOut, bookingRangeDays: dates.bookingDays, collectionPurpose: v.purpose, detailRankRanges: v.ranks, dayUseMode: v.dayUseMode, allowRepeat: v.allowRepeat, repeatReason: v.repeatReason }, resolve, reject } })));
+      const receipt = await new Promise((resolve, reject) => window.dispatchEvent(new CustomEvent("collector:submit-card", { detail: { input: { workerKey: card.key, ...(v.execution === "rank" && {rankOnly:true}), keyword, searchMode: v.searchMode, checkIn: dates.checkIn, checkOut: dates.bookingDays === 1 ? addDays(dates.checkIn, 1) : dates.checkOut, bookingRangeDays: dates.bookingDays, collectionPurpose: v.purpose, detailRankRanges: v.ranks, dayUseMode: v.dayUseMode, allowRepeat: v.allowRepeat, repeatReason: v.repeatReason }, resolve, reject } })));
       accepted += 1; notice(card, `${accepted}/${keywords.length}개 키워드를 접수했습니다. 아래 기록에서 진행 상태를 확인하세요.`, "success");
       if (receipt?.submissionUncertain) { notice(card, "접수 응답 확인 중입니다. 후속 키워드 접수를 보류했습니다. 기록을 확인하세요.", "error"); break; }
     }

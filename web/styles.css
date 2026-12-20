@@ -43877,6 +43877,14 @@ html[data-theme-resolved] :is(body.role-admin, body.role-b2b) .app-header h1 {
   line-height: 1.4;
 }
 
+.search-audit { grid-column: 1 / -1; min-width: 0; max-width: 100%; padding: 14px; border: 1px solid #839aa94d; border-radius: 12px; }
+.search-audit summary { cursor: pointer; font-weight: 700; overflow-wrap: anywhere; }
+.search-audit p { font-size: 13px; line-height: 1.6; }
+.search-audit > div { max-height: 55vh; overflow: auto; }
+.search-audit table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
+.search-audit :is(th, td) { padding: 9px 12px; white-space: nowrap; border-bottom: 1px solid #839aa936; }
+.search-audit td:nth-child(2) { min-width: 12em; max-width: 24em; white-space: normal; overflow-wrap:anywhere; }
+
 .place-rank-replay-notice {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

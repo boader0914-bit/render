@@ -7092,6 +7092,26 @@ function placeRankChangeForItem(item = {}) {
   ) || null;
 }
 
+function searchAuditHtml(audit) {
+  if (!isAdminRole() || audit?.version !== 1 || !Array.isArray(audit.entries)) return "";
+  const reasons = { ad:"광고", duplicate:"동일 ID 중복", missing_item:"항목 판독 불가",
+    missing_name:"업체명 없음", invalid_id:"ID 없음 또는 형식 오류", missing_category:"업종 정보 없음",
+    category_unmatched:"숙박 분류 기준 미일치" };
+  const lines = audit.entries.map(row => {
+    const ad = row.isAd === true ? "광고" : row.isAd == null ? "미확인" : row.alsoAdvertised ? "광고에도 노출" : "표식 없음";
+    const reason = row.organicRank ? "일반 " + row.organicRank + "위" : reasons[row.exclusion] || "확인 필요";
+    const fields = [(row.source === "ads" ? "광고 " : "목록 ") + row.position,
+      (row.name || "미확인") + (row.alsoAdvertised ? "(광고)" : ""), row.placeId || "—", row.category || "—", ad, reason];
+    return "<tr>" + fields.map(field => "<td>" + escapeHtml(String(field)) + "</td>").join("") + "</tr>";
+  }).join("");
+  return `<details class="search-audit">
+    <summary>전체 검색 목록과 제외 사유 · ${escapeHtml(audit.query)} · 응답 ${fmtNumber(audit.mainCount)}건 중 일반 ${fmtNumber(audit.organicCount)}건, 제외 ${fmtNumber(audit.excludedCount)}건</summary>
+    <p>한 번의 검색에서 받은 목록입니다. 별도 광고 목록 ${fmtNumber(audit.adListCount)}건은 일반 순위에서 제외합니다. 광고 표식이 없는 항목도 실제 광고 여부는 다를 수 있습니다.</p>
+    <div tabindex="0" role="region" aria-label="검색 결과별 일반 순위와 제외 사유"><table>
+    <thead><tr><th>원래 위치</th><th>업체명</th><th>플레이스 ID</th><th>업종</th><th>광고 표시</th><th>일반 순위 / 제외 사유</th></tr></thead>
+    <tbody>${lines}</tbody></table></div></details>`;
+}
+
 function renderCompanies() {
   const analysisItems = state.data?.availability?.items || [];
   const items = isAdminRole() ? rankedCompanyItems() : b2bScopedRankedCompanyItems();
@@ -7103,7 +7123,7 @@ function renderCompanies() {
       ? `${fmtNumber(items.length)} 순위 · 수량 수집 ${fmtNumber(ranking.inventoryLinkedCount || analysisItems.length)}`
       : `${fmtNumber(items.length)} 업체`;
   if (!items.length) {
-    els.companyList.innerHTML = `<div class="empty">네이버 순위 데이터가 없습니다.</div>`;
+    els.companyList.innerHTML = searchAuditHtml(ranking.searchAudit) + `<div class="empty">네이버 순위 데이터가 없습니다.</div>`;
     return;
   }
 
@@ -7165,7 +7185,7 @@ function renderCompanies() {
       </article>
     `;
   }).join("");
-  els.companyList.innerHTML = `${b2bRankBrief}${isAdminRole() ? sheetDisclosure("전체 수집 상태와 확인 대상", `${fmtNumber(analysisItems.length)}개 업체`, renderValidationBoard(analysisItems), "collection-overview-disclosure") : ""}${cards}`;
+  els.companyList.innerHTML = searchAuditHtml(ranking.searchAudit) + `${b2bRankBrief}${isAdminRole() ? sheetDisclosure("전체 수집 상태와 확인 대상", `${fmtNumber(analysisItems.length)}개 업체`, renderValidationBoard(analysisItems), "collection-overview-disclosure") : ""}${cards}`;
 }
 
 function dateForRangeLabel(label, run = {}) {
@@ -43570,7 +43590,7 @@ async function pollAdminCrawlRequests() {
   } finally { state.adminCrawlRequestPolling = false; }
 }
 
-async function submitCrawl(event) {
+async function submitCrawl(event, rankOnly = false) {
   event.preventDefault();
   ensureCrawlControls();
   const submitButton = els.crawlForm?.querySelector('button[type="submit"]');
@@ -43615,6 +43635,12 @@ async function submitCrawl(event) {
     payload.recrawlContext = state.pendingRecrawlContext;
   }
   payload.searchMode = correctedSearchMode(keyword, requestedMode, { recrawlContext: payload.recrawlContext });
+  if (rankOnly === true) {
+    if (payload.workerKey !== "web" || payload.searchMode !== "keyword" || intent.kind === "broad_lodging" || payload.recrawlContext) {
+      throw new Error("일반 지역 키워드 하나만 중앙 웹의 목록 조회에 사용할 수 있습니다.");
+    }
+    Object.assign(payload, { collectionMode:"fast", detailRankRanges:"없음", collectionPurpose:"basic_db", bookingRangeDays:1 });
+  }
   const inlineDetailContext = payload.recrawlContext?.source === "admin_db_detail" ? payload.recrawlContext : null;
   if (submitButton?.disabled) return;
   state.adminCrawlSubmitting = true;
@@ -43686,7 +43712,7 @@ async function submitCollectorCard(input) {
   setDetailRankRange(input.detailRankRanges, input.collectionPurpose);
   document.getElementById("crawlAllowRepeat").checked = input.allowRepeat === true;
   document.getElementById("crawlRepeatReason").value = input.repeatReason || "";
-  const request = await submitCrawl({ preventDefault() {} });
+  const request = await submitCrawl({ preventDefault() {} }, input.rankOnly === true);
   if (!request || ["failed", "blocked", "interrupted"].includes(request.status)) throw new Error(els.crawlStatus?.textContent || "수집 요청을 접수하지 못했습니다.");
   return request;
 }
