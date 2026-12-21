@@ -580,3 +580,36 @@ test("history pages preserve every allocation without a silent maximum or duplic
     assert.throws(() => f.scheduler.history({ offset: 10000001 }), { code: "ROTATION_HISTORY_QUERY_INVALID" });
   } finally { await f.close(); }
 });
+
+test("saved BG-first plan survives restart and a 429 cancels all later slots without worker fallback", async () => {
+  const keywords = ["포천글램핑", "경남글램핑", "서울근교글램핑", "경주글램핑", "대전글램핑"];
+  for (const stopAt of [1, 2, null]) {
+    const f = await fixture({executeSlot:async (payload,slot) => {
+      f.calls.push({payload,slot});
+      if (stopAt === f.calls.length) throw Object.assign(new Error("HTTP 429"),{ statusCode:429 });
+      return { runId:"scheduled_test_" + f.calls.length, collectionQuality:{status:"complete"} };
+    }});
+    try {
+      f.setTime("2026-12-21T22:00:00Z");
+      await f.prepare({workers:regularSixWorkers});
+      const old = defaultConfig("2026-12-23T01:00:00Z");
+      const plan = {...old, firstDate:"2026-12-23", time:"10:00", keywordIntervalMinutes:120, keywords,
+        workers:[{workerKey:"manual",dailyLimit:3},{workerKey:"web",dailyLimit:2}],
+        collection:{...old.collection,bookingDays:20,detailRankRanges:"1-10"}};
+      const preview = await f.scheduler.preview(plan,{days:7,startKeyword:keywords[0]});
+      assert.equal(preview.items.length,35);
+      assert.equal((await f.scheduler.updateConfig(plan,{startKeyword:keywords[0]})).enabled,false);
+      const started = await f.scheduler.setEnabled(true);
+      assert.equal(started.nextRunAt,"2026-12-23T01:00:00.000Z");
+      f.restart(); await f.scheduler.tick(); assert.equal(f.calls.length,0);
+      for (const item of preview.items.slice(0,6)) {
+        f.setTime(item.scheduledAt); await f.scheduler.tick();
+      }
+      assert.deepEqual(f.calls.map(c=>[c.payload.keyword,c.payload.workerKey]),
+        preview.items.slice(0,stopAt || 6).map(i=>[i.keyword,i.workerKey]));
+      const state = await f.scheduler.status();
+      assert.equal(state.enabled,!stopAt);
+      if (stopAt) assert.equal(state.reason,"PROVIDER_ACCESS_RESTRICTED");
+    } finally { await f.close(); }
+  }
+});

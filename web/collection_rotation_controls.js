@@ -57,13 +57,14 @@
   function validDay(value) { return /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value; }
   function todayKst(now = Date.now()) { return new Date(now + 9 * 3600000).toISOString().slice(0, 10); }
   function defaultDraft(now = Date.now()) {
-    return { keywords: "", web: true, manual: true, webLimit: "2", manualLimit: "2", firstDate: todayKst(now + 86400000), time: "09:00", keywordIntervalMinutes: "120", bookingDays: "", purpose: "revenue_detail", ranks: "1-20", dayUseMode: "inspect" };
+    return { keywords: "", firstWorker: "web", web: true, manual: true, webLimit: "2", manualLimit: "2", firstDate: todayKst(now + 86400000), time: "09:00", keywordIntervalMinutes: "120", bookingDays: "", purpose: "revenue_detail", ranks: "1-20", dayUseMode: "inspect" };
   }
+  function orderedWorkers(values) { return values.firstWorker === "manual" ? ["manual", "web"] : ["web", "manual"]; }
   function configFromDraft(values) {
     const keywords = keywordEntries(values.keywords), unique = new Set(keywords.map(value => value.toLowerCase()));
     if (!keywords.length || keywords.length > 100 || keywords.some(value => value.length > 160 || /[\x00-\x1f\x7f]/.test(value))) throw new Error("키워드를 한 줄에 하나씩, 최대 100개 입력하세요.");
     if (unique.size !== keywords.length) throw new Error(ERRORS.ROTATION_DUPLICATE_KEYWORDS);
-    const workers = Object.keys(WORKERS).filter(key => values[key]).map(workerKey => ({ workerKey, dailyLimit: Number(values[`${workerKey}Limit`]) }));
+    const workers = orderedWorkers(values).filter(key => values[key]).map(workerKey => ({ workerKey, dailyLimit: Number(values[`${workerKey}Limit`]) }));
     if (!workers.length || workers.some(worker => !Number.isSafeInteger(worker.dailyLimit) || worker.dailyLimit < 1 || worker.dailyLimit > 100)) throw new Error("수집기를 선택하고 하루 배정 수를 1~100개로 입력하세요.");
     const dailySlots = workers.reduce((total, worker) => total + worker.dailyLimit, 0);
     if (dailySlots > keywords.length) throw new Error(ERRORS.ROTATION_DAILY_SLOTS_EXCEED_KEYWORDS);
@@ -82,6 +83,7 @@
   }
   function draftFromConfig(config, now = Date.now()) {
     const draft = defaultDraft(now); if (!config) return draft;
+    draft.firstWorker = config.workers?.[0]?.workerKey || "web";
     draft.keywords = Array.isArray(config.keywords) ? config.keywords.join("\n") : "";
     for (const key of Object.keys(WORKERS)) { const worker = config.workers?.find(item => item.workerKey === key); draft[key] = Boolean(worker); draft[`${key}Limit`] = String(worker?.dailyLimit || 2); }
     for (const key of ["firstDate", "time", "keywordIntervalMinutes"]) if (config[key] != null) draft[key] = String(config[key]);
@@ -222,6 +224,7 @@
       const worker = node("div", "rotation-worker"), check = node("label", "rotation-worker-check"), input = node("input"); input.type = "checkbox"; input.id = `rotation_${key}`; inputs[key] = input; check.append(input, node("span", "", label));
       const count = field(`${key}Limit`, "하루 배정", "number"); inputs[`${key}Limit`].min = "1"; inputs[`${key}Limit`].max = "100"; inputs[`${key}Limit`].step = "1"; count.className += " rotation-limit"; worker.append(check, count); workerSet.append(worker);
     }
+    form.append(field("firstWorker", "첫 배정 수집기", "select", Object.entries(WORKERS)));
     form.append(workerSet); view.allocationHint = node("p", "rotation-hint"); form.append(view.allocationHint);
     const grid = node("div", "rotation-grid"); grid.append(field("firstDate", "수집 시작일", "date"), field("time", "첫 배정 시각 · 한국시간", "time"), field("keywordIntervalMinutes", "작업 시작 간격 · 분", "number"), field("bookingDays", "숙박 조회기간 · 관측일 포함", "number"), field("purpose", "수집 종류", "select", [["basic_db", "기본수집"], ["revenue_detail", "상세수집"]]), field("ranks", "상세수집 순위", "text"), field("dayUseMode", "데이유즈", "select", [["inspect", "유무확인"], ["lodging_only", "숙박만"], ["detail", "상세수집"]]));
     for (const name of ["firstDate", "time", "keywordIntervalMinutes", "bookingDays", "ranks"]) inputs[name].required = true;
@@ -290,8 +293,9 @@
         inputs.startKeyword.value = keywords.includes(selected) ? selected : ""; startChoicesKey = choicesKey;
       }
       view.keywordCount.textContent = `${keywords.length}개${dupes ? ` · 중복 ${dupes}개` : ""}`; view.keywordCount.dataset.tone = dupes ? "error" : "";
-      const limits = Object.keys(WORKERS).filter(key => values[key]).map(key => `${WORKERS[key]} ${Number(values[`${key}Limit`]) || 0}개`);
+      const limits = orderedWorkers(values).filter(key => values[key]).map(key => `${WORKERS[key]} ${Number(values[`${key}Limit`]) || 0}개`);
       view.allocationHint.textContent = `${limits.join(" + ") || "대상 수집기 선택 필요"} · 배정 순서대로 번갈아 실행`;
+      if (values.bookingDays === "20" && values.ranks === "1-10" && values.purpose === "revenue_detail") view.allocationHint.textContent += " · 광고 제외 일반 20위까지 관리 · 10위까지 상세 · 나머지 검색 목록 보관";
       const locked = Boolean(saved?.enabled || saved?.active), allowed = admin();
       for (const input of Object.values(inputs)) input.disabled = !allowed || busy || locked;
       for (const key of Object.keys(WORKERS)) inputs[`${key}Limit`].disabled = !allowed || busy || locked || !values[key];

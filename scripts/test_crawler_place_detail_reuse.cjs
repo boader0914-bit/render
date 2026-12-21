@@ -35,12 +35,12 @@ async function contextFile(root, value = { scope, entries: [] }, name = "reuse-i
   return filename;
 }
 
-function harness(root, { keyword = "가평글램핑", workerKey = "web", input, at = "2026-11-29T00:00:00.000Z", dayUseOnly = false, failedDate = null, rankIds = ["456"], block = null, finishAdvanceMs = 0, artifactWriteFailure = false } = {}) {
+function harness(root, { rangeDays = 30, keyword = "가평글램핑", workerKey = "web", input, at = "2026-11-29T00:00:00.000Z", dayUseOnly = false, failedDate = null, rankIds = ["456"], block = null, finishAdvanceMs = 0, artifactWriteFailure = false } = {}) {
   const calls = [];
   let fixed = Date.parse(at);
   class FixtureDate extends Date { constructor(...args) { super(...(args.length ? args : [fixed])); } static now() { return fixed; } }
-  const env = { CHECK_IN: dates[0], CHECK_OUT: dates.at(-1), BOOKING_RANGE_DAYS: "30", OUTPUTS_DIR: root,
-    SEARCH_MODE: "keyword", COLLECTION_MODE: "precision", COLLECTION_PURPOSE: "revenue_detail", DETAIL_RANK_RANGES: "1-20",
+  const env = { CHECK_IN: dates[0], CHECK_OUT: dates[rangeDays - 1], BOOKING_RANGE_DAYS: String(rangeDays), OUTPUTS_DIR: root,
+    SEARCH_MODE: "keyword", COLLECTION_MODE: "precision", COLLECTION_PURPOSE: "revenue_detail", DETAIL_RANK_RANGES: rangeDays === 20 ? "1-10" : "1-20",
     PRODUCT_MODE: "all", DAY_USE_MODE: "inspect", SCHEDULED_COLLECTION: "1", COLLECTOR_TRIGGER: "scheduled",
     COLLECTOR_WORKER_KEY: workerKey, COLLECTOR_WEB_RUNTIME: workerKey === "web" ? "1" : "0",
     COLLECTOR_WORKER_RUNTIME: workerKey === "manual" ? "1" : "0", NAVER_SCHEDULE_DELAY_MS: "0",
@@ -255,4 +255,24 @@ test("a source artifact storage failure is not silently converted to a successfu
   const roles = {};
   await assert.rejects(crawler.writePlaceDetailArtifact(roles), { code: "ENOSPC" });
   assert.deepEqual(roles, {});
+});
+
+test("20-day BG Pocheon detail can be shared with same-day BG Seoul only in the matching scope", async t => {
+  const root = await temporary(t), options = { rangeDays: 20, workerKey: "manual" };
+  const short = {...scope, checkOut: dates[19], bookingRangeDays:20, detailRankRanges:"1-10"};
+  const input = await contextFile(root,{scope:short, entries:[]});
+  const donor = await freshFixture(t,{...options,input,keyword:"포천글램핑"});
+  assert.deepEqual(donor.artifact.scope,short);
+  assert.equal(donor.artifact.entries.length,1);
+  const second = await temporary(t), from = await contextFile(second,donor.artifact);
+  const crawler = harness(second,{...options,input:from,keyword:"서울근교글램핑",at:"2026-11-29T05:00:00.000Z"});
+  await fsp.mkdir(crawler.outputDir,{recursive:true});
+  await crawler.loadPlaceDetailReuseInput();
+  const ranking = await crawler.collectNaverMain();
+  const result = await crawler.enrichNaverRowsWithBookingAvailability(ranking.overall);
+  assert.equal(result.successful,1); assert.equal(crawler.calls.length,1);
+  assert.equal(crawler.calls[0].operation,"rank");
+  const mismatch = harness(second,{keyword:"서울근교글램핑",workerKey:"manual",input:from});
+  await assert.rejects(mismatch.loadPlaceDetailReuseInput());
+  assert.equal(mismatch.calls.length,0);
 });

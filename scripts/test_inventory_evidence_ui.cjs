@@ -429,6 +429,7 @@ const reviewedAudit = {...sampleAudit,review:{total:2,rangeLabel:"1-10",candidat
   entries:[{position:1,name:"캠핑장",category:"캠핑",reviewRank:1,candidate:true,bookingEvidence:"unknown",exclusion:"category_unmatched"},
   {...sampleAudit.entries[1],reviewRank:2,candidate:true,bookingEvidence:"confirmed"}]};
 const reviewedHtml = context.searchAuditHtml(reviewedAudit);
+assert.match(context.searchAuditHtml({...reviewedAudit, managedRankLimit:20, managedCount:20}), /일반 순위 관리 20곳 · 21위부터 원본 보관/);
 assert.match(reviewedHtml,/현재 기준 일반 2곳 .*당시 채택 1곳/);
 assert.match(reviewedHtml,/후보 · 미확인.*숙박 분류 기준 미일치.*숙소\(광고\).*후보 · 확인/);
 context.isAdminRole=()=>false;

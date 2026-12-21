@@ -7,7 +7,10 @@ const MAX_PLACE_DETAIL_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_PLACE_DETAIL_ENTRIES = 60;
 const KEYWORDS = new Set(["서울근교글램핑", "가평글램핑", "포천글램핑"]);
 const WORKERS = new Set(["web", "manual"]);
-const DAYS = 30;
+function supportedWindow(scope) {
+  return (scope?.bookingRangeDays === 30 && scope.detailRankRanges === "1-20")
+    || (scope?.bookingRangeDays === 20 && scope.detailRankRanges === "1-10");
+}
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const ID = /^[1-9]\d{0,19}$/;
 const RUN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/;
@@ -40,12 +43,11 @@ function dateAt(date, day) {
 }
 
 function canonicalScope(value) {
-  if (!exactKeys(value, SCOPE_KEYS) || value.version !== PLACE_DETAIL_VERSION || value.bookingRangeDays !== DAYS
-      || !dateAt(value.checkIn, 0) || dateAt(value.checkIn, DAYS - 1) !== value.checkOut
+  if (!exactKeys(value, SCOPE_KEYS) || value.version !== PLACE_DETAIL_VERSION || !supportedWindow(value)
+      || !dateAt(value.checkIn, 0) || dateAt(value.checkIn, value.bookingRangeDays - 1) !== value.checkOut
       || !Number.isSafeInteger(value.adults) || value.adults < 1 || value.adults > 50
       || value.productMode !== "all" || !["inspect", "lodging_only", "detail"].includes(value.dayUseMode)
-      || value.collectionMode !== "precision" || value.collectionPurpose !== "revenue_detail"
-      || value.detailRankRanges !== "1-20") return null;
+      || value.collectionMode !== "precision" || value.collectionPurpose !== "revenue_detail") return null;
   return Object.fromEntries(SCOPE_KEYS.map(key => [key, value[key]]));
 }
 
@@ -85,6 +87,7 @@ function validSource(value, scope) {
 }
 
 function validatePlaceDetailCoverage(target, scope, businessId) {
+  if (!supportedWindow(scope)) return false;
   if (!object(target) || typeof businessId !== "string" || !ID.test(businessId) || target.businessId !== businessId
       || target.productListComplete !== true || target.dayUseMode !== scope.dayUseMode
       || !["present", "absent", "unknown"].includes(target.dayUsePresence)
@@ -92,15 +95,15 @@ function validatePlaceDetailCoverage(target, scope, businessId) {
       || !["discovered", "eligible", "excluded", "queried", "truncated", "dayUseExcludedByMode"].every(key => integer(target[key]))
       || !target.eligible || target.discovered !== target.eligible + target.excluded
       || target.dayUseExcludedByMode > target.excluded || target.queried !== target.eligible || target.truncated !== 0
-      || target.expectedDays !== DAYS || !Array.isArray(target.days) || target.days.length !== DAYS) return false;
+      || target.expectedDays !== scope.bookingRangeDays || !Array.isArray(target.days) || target.days.length !== scope.bookingRangeDays) return false;
   return target.days.every((day, index) => object(day) && day.date === dateAt(scope.checkIn, index)
     && day.eligible === target.eligible && day.queried === target.eligible && day.succeeded === target.eligible
     && day.failed === 0 && day.truncated === 0);
 }
 
 function validWeekly(weekly, scope) {
-  return object(weekly) && weekly.requestedDays === DAYS && weekly.calculationVersion === "booking-observation-v3"
-    && Array.isArray(weekly.dates) && weekly.dates.length === DAYS && Array.isArray(weekly.productDetails)
+  return object(weekly) && weekly.requestedDays === scope.bookingRangeDays && weekly.calculationVersion === "booking-observation-v3"
+    && Array.isArray(weekly.dates) && weekly.dates.length === scope.bookingRangeDays && Array.isArray(weekly.productDetails)
     && weekly.dates.every((day, index) => day?.date === dateAt(scope.checkIn, index) && day.calculationVersion === "booking-observation-v3"
       && Array.isArray(day.productDetails) && day.productDetails.length > 0);
 }

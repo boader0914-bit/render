@@ -502,3 +502,23 @@ test("a zero-geometry rotation parent cannot start its automatic read until it b
   ui.parent.hidden = false; ui.observers[0].callback(); await until(() => ui.calls.length === 1); for (let i = 0; i < 6; i++) await tick();
   ui.observers[0].callback(); ui.visibility(); assert.equal(ui.calls.length, 1);
 });
+
+test("BG-first 5-slot schedule round trips, repeating daily with 20 inclusive dates across the year", () => {
+  const keywords = ["포천글램핑", "경남글램핑", "서울근교글램핑", "경주글램핑", "대전글램핑"];
+  const config = helpers.configFromDraft({ ...draft(), keywords: keywords.join("\n"), firstWorker: "manual",
+    firstDate: "2026-12-23", time: "10:00", manualLimit: "3", webLimit: "2", bookingDays: "20", ranks: "1-10" });
+  assert.deepEqual(helpers.configFromDraft(helpers.draftFromConfig(config)), config);
+  const { items } = planDays(config, {days: 7});
+  assert.equal(items.length, 35);
+  for (const [i, slot] of items.entries()) {
+    const pos = i % 5;
+    assert.equal(slot.keyword, keywords[pos]);
+    assert.equal(slot.workerKey, pos % 2 ? "web" : "manual");
+    assert.equal(Date.parse(slot.scheduledAt), Date.UTC(2026, 11, 23 + Math.floor(i/5), 1 + pos*2));
+    const p = require("./collection_rotation_scheduler.cjs").payloadFor(config, slot);
+    assert.equal(p.detailRankRanges,"1-10"); assert.equal(p.bookingRangeDays,20);
+    assert.equal(Date.parse(p.checkOut) - Date.parse(p.checkIn),19 * 86400000);
+    assert.equal(p.bookingRangePlaceLimit,10); assert.equal(p.collectionMode,"precision");
+    assert.equal(p.scheduledCollection,true); assert.equal(Object.hasOwn(p,"requestPacing"), false);
+  }
+});

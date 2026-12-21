@@ -3564,6 +3564,13 @@ async function collectNaverMain() {
       attempt.filteredOut = overallRefs.length - overall.length;
       attempt.requestedRankMatches = overall.filter(row => rankInRanges(row.overall_rank, DETAIL_RANK_RANGES)).length;
       if (keywordPlaceList && !overall.length) continue;
+      // Keep the full search audit. Only the scheduled 20-day precision profile narrows the ranking export.
+      if (SCHEDULED_COLLECTION && BOOKING_RANGE_DAYS === 20 && DETAIL_RANK_RANGE_LABEL === "1-10"
+          && COLLECTION_MODE === "precision" && COLLECTION_PURPOSE === "revenue_detail") {
+        naverSearchAudit.managedRankLimit = 20;
+        overall = overall.slice(0, naverSearchAudit.managedRankLimit);
+        naverSearchAudit.managedCount = overall.length;
+      }
     } else {
       overall = overallRefs.map((ref, index) => mapNaverItem(state, state[ref.__ref], {
         query, overall_rank: index + 1, 구분: "비광고"

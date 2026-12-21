@@ -1139,3 +1139,20 @@ test("failed keyword search records other list structures without persisting unk
   assert.equal(adBusinesses.selected.directItems.state, "empty");
   assert.doesNotMatch(json + crawler.logs.join(" "), /fixture-private|__ref/);
 });
+
+test("20-day scheduled search keeps 50 audit rows with ads, manages organic 20 and details 10 only", async () => {
+  const items=Array.from({length:50},(_,i)=>({name:"숙소"+i,id:String(100+i),category:"캠핑",isAd:i<3,hasBooking:true}));
+  for (const scheduled of ["1","0"]) {
+    const crawler=harness({env:{SEARCH_MODE:"keyword",SCHEDULED_COLLECTION:scheduled,BOOKING_RANGE_DAYS:"20",
+      CHECK_OUT:"2026-10-11",DETAIL_RANK_RANGES:"1-10",COLLECTION_PURPOSE:"revenue_detail",COLLECTION_MODE:"precision"},
+      setup:'process.calls=[];collectNaverBookingAvailability=async id=>{process.calls.push(id);return {status:"미확보"}};'+
+        'getNaverState=async query=>({status:200,state:{ROOT_QUERY:{["placeList("+JSON.stringify({input:{query,display:50}})+")"]:{businesses:{items:'+JSON.stringify(items)+'}}}}});'});
+    const n=await crawler.collectNaverMain();
+    const m=manifestFixture(); crawler.addCollectionDiagnostics(m);
+    assert.equal(n.overall.length,scheduled==="1"?20:47); assert.equal(n.ads.length,3);
+    assert.equal(m.naverSearchAudit.entries.length,50); assert.equal(m.naverSearchAudit.organicCount,47);
+    assert.equal(m.naverSearchAudit.managedCount,scheduled==="1"?20:undefined);
+    await crawler.enrichNaverRowsWithBookingAvailability([...n.overall,...n.ads]);
+    assert.deepEqual(Array.from(crawler.process.calls),Array.from({length:10},(_,i)=>String(i+103)));
+  }
+});
