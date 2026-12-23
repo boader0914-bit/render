@@ -187,6 +187,8 @@ function createCollectionRotationScheduler(options = {}) {
   let stopped = false;
   let ticking = null;
   let activeId = null;
+  let inputRetryId = null;
+  const INPUT_FAILED = "COLLECTOR_PLACE_DETAIL_INPUT_FAILED";
   let lastError = null;
   let epoch = 0;
   const instant = () => { const at = new Date(now()); if (!Number.isFinite(at.getTime())) throw fault("ROTATION_TIME_INVALID"); return at; };
@@ -245,6 +247,8 @@ function createCollectionRotationScheduler(options = {}) {
         worker_key TEXT NOT NULL, keyword TEXT NOT NULL, scheduled_at TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT, finished_at TEXT,
         error_code TEXT, result_json TEXT, receipt_json TEXT, UNIQUE(day,slot_index), UNIQUE(day,keyword));
       CREATE TABLE IF NOT EXISTS rotation_events (id INTEGER PRIMARY KEY, at TEXT NOT NULL, kind TEXT NOT NULL, code TEXT, item_id TEXT);`);
+    db.exec(`CREATE TABLE IF NOT EXISTS rotation_input_retries (
+      slot_id TEXT PRIMARY KEY REFERENCES rotation_slots(id), previous_row_json TEXT NOT NULL, accepted_at TEXT NOT NULL);`);
     db.exec(`CREATE TABLE IF NOT EXISTS rotation_reconciliations (slot_id TEXT PRIMARY KEY REFERENCES rotation_slots(id), run_id TEXT NOT NULL,
       expected_version TEXT NOT NULL, applied_version TEXT NOT NULL, manifest_sha256 TEXT NOT NULL, previous_row_json TEXT NOT NULL,
       proof_json TEXT NOT NULL, reconciled_at TEXT NOT NULL);`);
@@ -308,6 +312,7 @@ function createCollectionRotationScheduler(options = {}) {
   }
   function pause(reason, planState = "paused") {
     transaction(() => persistPause(reason, planState));
+    inputRetryId = null;
     epoch += 1;
   }
   async function conflict(config, phase) {
@@ -544,6 +549,45 @@ function createCollectionRotationScheduler(options = {}) {
     const result = status();
     return { ...result, dailyLimitsUpdate: metadata(result.revision) };
   }
+  // One explicit retry of the first BG slot only. Preserve the failed receipt,
+  // keep automatic scheduling disabled and never infer approval from a restart.
+  function inputRetryCandidate() {
+    const record = state(), day = dateKey(instant());
+    if (stopped || activeId || configOf(record).enabled || record.reason !== INPUT_FAILED || record.plan_state !== "paused"
+        || db.prepare("SELECT 1 FROM rotation_slots WHERE status IN ('running','uncertain','waiting','queued') LIMIT 1").get()) return null;
+    const row = db.prepare("SELECT * FROM rotation_slots WHERE day=? AND slot_index=0").get(day);
+    if (!row || row.id !== `rotation_${day}_1` || row.status !== "failed" || row.error_code !== INPUT_FAILED
+        || row.worker_key !== "manual" || !row.started_at || !row.finished_at || !row.receipt_json || !row.result_json
+        || db.prepare("SELECT 1 FROM rotation_input_retries WHERE slot_id=?").get(row.id)) return null;
+    const slot = rowItem(row), result = JSON.parse(row.result_json), receipt = slot.receipt;
+    const frozen = db.prepare("SELECT * FROM rotation_days WHERE day=?").get(day);
+    if (slot.revision !== record.revision || basePlanHash(JSON.parse(frozen.config_json)) !== basePlanHash(configOf(record))
+        || result.status !== "failed" || result.errorCode !== INPUT_FAILED || result.runId || result.collectionQuality
+        || receipt.id !== slot.id || receipt.keyword !== slot.keyword || receipt.workerKey !== slot.workerKey
+        || receipt.acceptedAt !== row.started_at || slot.bookingDays !== 20 || slot.detailRankRanges !== "1-10"
+        || !require("./lib/collection_place_detail_reuse.cjs").placeDetailScope(payloadFor(configOf(record), slot))) return null;
+    return row;
+  }
+  async function retryInput(input) {
+    initialize();
+    const row = inputRetryCandidate(), record = state(), config = configOf(record), checkEpoch = epoch;
+    if (!row || !object(input) || input.slotId !== row.id || input.failedAt !== row.finished_at
+        || input.confirm !== "retry-input-once" || Object.keys(input).length !== 3) throw fault("ROTATION_INPUT_RETRY_UNAVAILABLE",409);
+    await checkActivation(config);
+    const slot = rowItem(row);
+    const scope = require("./lib/collection_place_detail_reuse.cjs").placeDetailScope(payloadFor(config,slot));
+    if (await options.verifyInputFailure?.(slot,scope) !== true) throw fault("ROTATION_INPUT_UNVERIFIED",409);
+    const at = instant().toISOString();
+    transaction(() => {
+      if (epoch !== checkEpoch || JSON.stringify(inputRetryCandidate()) !== JSON.stringify(row)) throw fault("ROTATION_INPUT_RETRY_UNAVAILABLE",409);
+      db.prepare("INSERT INTO rotation_input_retries VALUES(?,?,?)").run(row.id, JSON.stringify(row), at);
+      acceptSlot(row, slot, at, true);
+      event("input_retry", INPUT_FAILED, row.id);
+    });
+    inputRetryId = slot.id;
+    runAccepted(config, slot, at).catch(() => { lastError ||= "ROTATION_PERSISTENCE_FAILED"; });
+    return { accepted: true, slotId: slot.id };
+  }
   async function setEnabled(enabled) {
     initialize();
     if (typeof enabled !== "boolean") throw fault("ROTATION_ENABLED_INVALID");
@@ -555,9 +599,23 @@ function createCollectionRotationScheduler(options = {}) {
     if (!record.revision) throw fault("ROTATION_SAVE_REQUIRED", 409);
     if (db.prepare("SELECT COUNT(*) AS count FROM rotation_slots WHERE status='uncertain'").get().count) throw fault("ROTATION_UNRESOLVED_EXECUTION", 409);
     const checkEpoch = epoch;
+    const day = dateKey(instant());
+    const retry = db.prepare("SELECT s.* FROM rotation_slots s JOIN rotation_input_retries r ON s.id=r.slot_id WHERE s.day=?").get(day);
+    if (retry && record.reason === INPUT_FAILED) {
+      const slot = rowItem(retry);
+      if (slot.revision !== record.revision || slot.status !== "complete" || slot.collectionQuality?.status !== "complete"
+          || !slot.runId || await options.inputRetryDbComplete?.(slot) !== true) throw fault("ROTATION_RETRY_DB_REQUIRED",409);
+    }
     await checkActivation(config);
-    if (epoch !== checkEpoch || record.revision !== state().revision || activeId) throw fault("ROTATION_CONFIG_CHANGED", 409);
+    if (epoch !== checkEpoch || record.revision !== state().revision || activeId || day !== dateKey(instant())) throw fault("ROTATION_CONFIG_CHANGED", 409);
     transaction(() => {
+      if (retry && record.reason === INPUT_FAILED) {
+        // Explicit resume only. Never backfill elapsed, claimed or otherwise protected rows.
+        db.prepare(`UPDATE rotation_slots SET status='queued',error_code=NULL WHERE day=? AND slot_index>0
+          AND status='paused' AND error_code=? AND scheduled_at>=? AND started_at IS NULL AND finished_at IS NULL
+          AND result_json IS NULL AND receipt_json IS NULL`).run(day,INPUT_FAILED,instant().toISOString());
+        event("input_retry_resumed",null,retry.id);
+      }
       config.enabled = true;
       db.prepare("UPDATE rotation_state SET config_json=?,plan_state='scheduled',reason=NULL,updated_at=? WHERE id=1").run(JSON.stringify(config), instant().toISOString());
       event("enabled");
@@ -649,13 +707,21 @@ function createCollectionRotationScheduler(options = {}) {
     }
     const startedAt = instant().toISOString();
     const slot = rowItem(row);
-    const receipt = { version: VERSION, id: slot.id, workerKey: slot.workerKey, keyword: slot.keyword, day, acceptedAt: startedAt };
-    transaction(() => {
-      const changed = db.prepare("UPDATE rotation_slots SET status='running',started_at=?,error_code=NULL,receipt_json=? WHERE id=? AND status IN ('queued','waiting')")
-        .run(startedAt, JSON.stringify(receipt), slot.id);
-      if (changed.changes !== 1) throw fault("ROTATION_RECEIPT_ALREADY_ACCEPTED", 409);
-      event("accepted", null, slot.id);
-    });
+    transaction(() => acceptSlot(row, slot, startedAt, false));
+    return runAccepted(dayConfig, slot, startedAt);
+  }
+  function receiptFor(slot, startedAt) {
+    return { version: VERSION, id: slot.id, workerKey: slot.workerKey, keyword: slot.keyword, day: slot.day, acceptedAt: startedAt };
+  }
+  function acceptSlot(row, slot, startedAt, retry) {
+    const where = retry ? "status='failed' AND error_code='COLLECTOR_PLACE_DETAIL_INPUT_FAILED'" : "status IN ('queued','waiting')";
+    const changed = db.prepare("UPDATE rotation_slots SET status='running',started_at=?,finished_at=NULL,result_json=NULL,error_code=NULL,receipt_json=? WHERE id=? AND "+where)
+      .run(startedAt, JSON.stringify(receiptFor(slot, startedAt)), row.id);
+    if (changed.changes !== 1) throw fault("ROTATION_RECEIPT_ALREADY_ACCEPTED", 409);
+    event("accepted", null, slot.id);
+  }
+  async function runAccepted(dayConfig, slot, startedAt) {
+    const receipt = receiptFor(slot, startedAt);
     activeId = slot.id;
     let result;
     try {
@@ -715,7 +781,7 @@ function createCollectionRotationScheduler(options = {}) {
       try { pause(lastError, "review"); } catch { /* A persisted running receipt remains fail-closed on restart. */ }
       stopped = true;
       throw fault(lastError, 503);
-    } finally { activeId = null; }
+    } finally { activeId = null; inputRetryId = null; }
   }
   function tick() {
     if (!ticking) ticking = executeTick().catch(error => { lastError = safeCode(error?.code); throw fault(lastError, 503); }).finally(() => { ticking = null; });
@@ -982,7 +1048,9 @@ function createCollectionRotationScheduler(options = {}) {
     for (const item of todayItems) counts[item.status] = (counts[item.status] || 0) + 1;
     const oneDayTrials = db.prepare("SELECT * FROM rotation_one_day_trials ORDER BY day DESC LIMIT 31").all().map(row => trialSummary(row, record, config));
     const oneDayTrial = oneDayTrials.filter(trial => ["armed", "allocated", "needs_verification"].includes(trial.status)).sort((a, b) => a.day.localeCompare(b.day))[0] || oneDayTrials[0] || null;
-    return { version: VERSION, config, revision: record.revision, basePlanHash: basePlanHash(config), oneDayTrials, oneDayTrial, cursor: record.cursor, nextKeyword: config.keywords[record.cursor], enabled: config.enabled,
+    const candidate = record.reason === INPUT_FAILED ? inputRetryCandidate() : null;
+    return { inputRetry: candidate ? {slotId:candidate.id,keyword:candidate.keyword,failedAt:candidate.finished_at} : null,
+      version: VERSION, config, revision: record.revision, basePlanHash: basePlanHash(config), oneDayTrials, oneDayTrial, cursor: record.cursor, nextKeyword: config.keywords[record.cursor], enabled: config.enabled,
       active: Boolean(activeId), activeSlotId: activeId, planState: activeId ? "running" : resumeReviewSlotIds.length ? "review" : record.plan_state,
       reason: record.reason || (resumeReviewSlotIds.length ? RESUME_EVIDENCE_PRESENT : null), updatedAt: record.updated_at,
       resumeCutoffAt: cutoff, resumeReviewSlotIds,
@@ -997,7 +1065,8 @@ function createCollectionRotationScheduler(options = {}) {
   function stop() { stopped = true; epoch += 1; if (timer) clearIntervalImpl(timer); timer = null; }
   function close() { stop(); if (activeId || ticking) throw fault("ROTATION_EXECUTION_ACTIVE", 409); if (db) { db.close(); db = null; } }
   function isEnabled() { initialize(); return configOf().enabled && !stopped; }
-  return { status, monitorSnapshot, preview, previewOneDayTrial, registerOneDayTrial, cancelOneDayTrial, updateConfig, updateDailyLimits, setEnabled, tick, start, stop, history, close, isEnabled, reconcileCompleted, storePath };
+  function permitsSlot(id) { return isEnabled() || (!stopped && Boolean(id) && inputRetryId === id && activeId === id); }
+  return { status, retryInput, permitsSlot, monitorSnapshot, preview, previewOneDayTrial, registerOneDayTrial, cancelOneDayTrial, updateConfig, updateDailyLimits, setEnabled, tick, start, stop, history, close, isEnabled, reconcileCompleted, storePath };
 }
 
 module.exports = { createCollectionRotationScheduler, defaultConfig, validateConfig, planDays, payloadFor, resultFor, errorResult,

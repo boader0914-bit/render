@@ -1056,6 +1056,11 @@ const keywordWorkerSchedulers = Object.fromEntries(["web", "manual", "scheduled"
 const scheduleMutation = serialExecutor();
 const collectionRotationScheduler = createCollectionRotationScheduler({
   dataDir: DATA_DIR,
+  verifyInputFailure: (slot,scope) => collectorBrokers.manual?.verifiedInputFailure(slot,scope),
+  inputRetryDbComplete: async slot => {
+    const job = await collectionPostprocessQueue.status({runId:slot.runId});
+    return job?.runId === slot.runId && job.scheduleOccurrenceId === slot.id && job.state === "complete";
+  },
   onResultCommitted: async result => {
     collectionHistory.invalidate();
     if (["complete", "reused"].includes(result.status) && result.runId) await collectionPostprocessQueue.release(result.runId);
@@ -2406,7 +2411,7 @@ function pumpRotationCrawls() {
   rotationPump=(async()=>{
     for(const lane of Object.values(crawlLanes)) for(const job of [...lane.crawlQueue]) {
       if(!job.payload.rotationCollection) continue;
-      const paused=!collectionRotationScheduler.isEnabled();
+      const paused=!collectionRotationScheduler.permitsSlot(job.payload.scheduleOccurrenceId);
       const expired=Number.isFinite(job.payload.queueDeadline) && Date.now()>=job.payload.queueDeadline;
       if(!paused && !expired) continue;
       lane.crawlQueue.splice(lane.crawlQueue.indexOf(job),1);
@@ -19333,7 +19338,7 @@ async function collectionContextForCrawl(payload, plan, adults) {
 
 async function runCrawlerInternal(payload) {
   if(payload.rotationCollection) {
-    if(!collectionRotationScheduler.isEnabled()) throw Object.assign(new Error("공동 순환예약이 일시정지되었습니다."),{code:"COLLECTION_ROTATION_PAUSED",statusCode:409});
+    if(!collectionRotationScheduler.permitsSlot(payload.scheduleOccurrenceId)) throw Object.assign(new Error("공동 순환예약이 일시정지되었습니다."),{code:"COLLECTION_ROTATION_PAUSED",statusCode:409});
     await assertCollectorReady(payload.workerKey,true);
   }
   if (payload.scheduledCollection && Number.isFinite(payload.queueDeadline) && Date.now() >= payload.queueDeadline) {
@@ -19413,7 +19418,7 @@ async function runCrawlerInternal(payload) {
       broker: collectorBrokerForLane(), keyword, env, payload: expected,
       ...(payload.rotationCollection ? {queuedTimeoutMs:120000,preserveUnclaimedPause:true} : {}),
       queueDeadline: payload.queueDeadline,
-      shouldCancelQueued: () => payload.trigger==="scheduled" && (pausedScheduleOccurrences.has(payload.scheduleOccurrenceId) || (payload.rotationCollection && !collectionRotationScheduler.isEnabled())) && (crawlLane().activeCrawlJob?.waiterCount||1)<=1,
+      shouldCancelQueued: () => payload.trigger==="scheduled" && (pausedScheduleOccurrences.has(payload.scheduleOccurrenceId) || (payload.rotationCollection && !collectionRotationScheduler.permitsSlot(payload.scheduleOccurrenceId))) && (crawlLane().activeCrawlJob?.waiterCount||1)<=1,
       context,
       onJob: id => { crawlLane().activeCollectorJobId = id; },
       isCancelled: () => crawlLane().activeCrawlCancelRequested
@@ -19958,7 +19963,7 @@ async function route(req, res) {
         page.items = await withCollectionPostprocess(page.items);
         return send(res,200,page);
       }
-      if(reqUrl.pathname==="/api/collection-rotation/daily-limits") {
+      if(reqUrl.pathname==="/api/collection-rotation/daily-limits" || reqUrl.pathname==="/api/collection-rotation/retry-input") {
         res.setHeader("Cache-Control", "private, no-store");
         if(req.method!=="POST") return send(res,405,{error:"Method not allowed"});
         let origin; try { origin=new URL(String(req.headers.origin || "")); } catch {}
@@ -19975,6 +19980,10 @@ async function route(req, res) {
       const payload=await parseJsonBody(req);
       if(req.method==="POST" && reqUrl.pathname==="/api/collection-rotation/daily-limits")
         return send(res,200,await scheduleMutation(()=>collectionRotationScheduler.updateDailyLimits(payload)));
+      if(req.method==="POST" && reqUrl.pathname==="/api/collection-rotation/retry-input") {
+        assertRequestRateLimit(req, "adminCrawl", RATE_LIMIT_POLICIES.adminCrawl, session.username || "");
+        return send(res,202,await scheduleMutation(()=>collectionRotationScheduler.retryInput(payload)));
+      }
       if(req.method==="POST" && reqUrl.pathname==="/api/collection-rotation/reconcile") {
         return send(res,200,await scheduleMutation(async()=>{
           if(collectionRecoveryActive || collectorProtectionReviewWorkers.size) throw Object.assign(new Error("수집 기록을 검토 중입니다."),{code:"COLLECTOR_RECOVERY_BUSY",statusCode:409});
@@ -20998,6 +21007,7 @@ async function route(req, res) {
         dayUseMode:normalizeDayUseMode(payload.dayUseMode ?? "inspect"),
         workerKey:selectedWorkerKey(payload.workerKey || "manual"),
         trigger:"manual",
+        rotationCollection:false,
         scheduledCollection:false,
         allowRepeat:payload.allowRepeat===true && String(payload.repeatReason||"").trim().length>=4,
         sourceRole: USER_ROLES.admin,

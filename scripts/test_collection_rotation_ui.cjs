@@ -86,6 +86,7 @@ async function mockUi({ saved = true, previewGate, readFailure = false, trialSup
         returnDay: new Date(Date.parse(payload.day + "T00:00:00Z") + 86400000).toISOString().slice(0, 10), status: "armed", createdAt: new Date(now).toISOString(), cancelledAt: null };
       state.oneDayTrials = [state.oneDayTrial]; result = state;
     }
+    else if (url.endsWith("/retry-input")) { state.active=true; state.inputRetry=null; result={accepted:true,slotId:payload.slotId}; }
     else if (url.endsWith("/preview")) { if (previewGate) await previewGate.promise; result = planDays(payload.config, { days: payload.days }); }
     else if (method === "PUT") { state = { ...state, config: payload, enabled: false, revision: state.revision + 1, upcomingItems: planDays(payload).items }; result = state; }
     else if (url.endsWith("/enabled")) { state.enabled = payload.enabled; state.config.enabled = payload.enabled; state.planState = payload.enabled ? "scheduled" : "paused"; result = state; }
@@ -521,4 +522,18 @@ test("BG-first 5-slot schedule round trips, repeating daily with 20 inclusive da
     assert.equal(p.bookingRangePlaceLimit,10); assert.equal(p.collectionMode,"precision");
     assert.equal(p.scheduledCollection,true); assert.equal(Object.hasOwn(p,"requestPacing"), false);
   }
+});
+
+test("input retry is separate from enabling, never issued by a read",async()=>{
+  const ui=await mockUi();
+  assert.equal(ui.button("입력 실패 회차 1회 실행").hidden,true);
+  const slotId="rotation_2026-12-23_1",failedAt="2026-12-23T01:00:20.840Z";
+  ui.state.inputRetry={keyword:"포천글램핑",slotId,failedAt};
+  await ui.controller.refresh();
+  const retry=ui.button("포천글램핑 · BG 입력 실패 회차만 1회 실행");
+  assert.equal(retry.disabled,false);assert.equal(retry.hidden,false);
+  assert.equal(ui.calls.filter(c=>c.method==="POST").length,0);
+  await retry.event("click");
+  assert.deepEqual(ui.calls.filter(c=>c.method==="POST").map(c=>c.payload),[{slotId,failedAt,confirm:"retry-input-once"}]);
+  assert.equal(retry.hidden,true);assert.equal(ui.state.enabled,false);
 });

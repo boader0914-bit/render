@@ -613,3 +613,60 @@ test("saved BG-first plan survives restart and a 429 cancels all later slots wit
     } finally { await f.close(); }
   }
 });
+
+for (const outcome of ["complete","blocked","input-failed","late"]) test("explicit pre-spawn retry once, schedule stays off: "+outcome,async()=>{
+  const code="COLLECTOR_PLACE_DETAIL_INPUT_FAILED", gate=deferred();
+  let proof=false, db=false;
+  const f=await fixture({
+    verifyInputFailure:(slot,scope)=>proof && slot.keyword==="포천글램핑" && scope.checkOut==="2027-01-11",
+    inputRetryDbComplete:slot=>db && slot.runId==="fresh_manual_1",
+    executeSlot:async payload=>{
+      f.calls.push(payload);
+      if(f.calls.length===1)throw Object.assign(Error(code),{code});
+      await gate.promise;
+      if(outcome==="blocked")throw Object.assign(Error("HTTP 429"),{statusCode:429});
+      if(outcome==="input-failed")throw Object.assign(Error(code),{code});
+      return {runId:"fresh_manual_1",collectionQuality:{status:"complete"}};
+    }
+  });
+  try{
+    f.setTime("2026-12-22T22:00:00Z");
+    const base=defaultConfig("2026-12-23T01:00:00Z");
+    await f.scheduler.updateConfig({...base,firstDate:"2026-12-23",time:"10:00",keywordIntervalMinutes:120,
+      keywords:["포천글램핑","경남글램핑","서울근교글램핑","경주글램핑","대전글램핑"],
+      workers:[{workerKey:"manual",dailyLimit:3},{workerKey:"web",dailyLimit:2}],
+      collection:{...base.collection,bookingDays:20,detailRankRanges:"1-10"}},{startKeyword:"포천글램핑"});
+    await f.scheduler.setEnabled(true);
+    f.setTime("2026-12-23T01:00:12Z");await f.scheduler.tick();
+    f.restart();
+    const {slotId,failedAt}=f.scheduler.status().inputRetry;
+    const retry={slotId,failedAt,confirm:"retry-input-once"};
+    await assert.rejects(f.scheduler.retryInput(retry),{code:"ROTATION_INPUT_UNVERIFIED"});
+    proof=true;
+    await assert.rejects(f.scheduler.retryInput({...retry,slotId:slotId+"2"}));
+    f.setTime("2026-12-23T01:45:00Z");
+    const attempts=await Promise.allSettled([f.scheduler.retryInput(retry),f.scheduler.retryInput(retry)]);
+    assert.equal(attempts.filter(r=>r.value?.accepted).length,1);
+    assert.equal(f.scheduler.isEnabled(),false);
+    assert.equal(f.scheduler.permitsSlot(slotId),true);assert.equal(f.scheduler.permitsSlot(slotId+"2"),false);
+    await assert.rejects(f.scheduler.setEnabled(true));
+    assert.deepEqual(f.calls[1],f.calls[0]);
+    gate.resolve();await new Promise(setImmediate);
+    await f.scheduler.tick();
+    assert.equal(f.scheduler.status().enabled,false);
+    assert.equal(f.calls.length,2);
+    const previous=JSON.parse(readStore(f.scheduler.storePath,"SELECT previous_row_json FROM rotation_input_retries")[0].previous_row_json);
+    assert.equal(previous.error_code,code);assert.equal(previous.finished_at,failedAt);
+    f.restart();await assert.rejects(f.scheduler.retryInput(retry));
+    assert.equal(f.scheduler.status().todayItems.filter(s=>s.status==="paused").length,4);
+    if(outcome==="blocked"){assert.equal(f.scheduler.status().todayItems[0].status,"blocked");return;}
+    await assert.rejects(f.scheduler.setEnabled(true),{code:"ROTATION_RETRY_DB_REQUIRED"});
+    if(outcome==="input-failed")return;
+    db=true;
+    if(outcome==="late")f.setTime("2026-12-23T03:01:00Z");
+    const resumed=await f.scheduler.setEnabled(true);
+    assert.equal(resumed.todayItems.filter(s=>s.status==="queued").length,outcome==="late"?3:4);
+    f.setTime("2026-12-23T03:30:00Z");await f.scheduler.tick();assert.equal(f.calls.length,2);
+    f.setTime("2026-12-23T03:45:00Z");await f.scheduler.tick();assert.equal(f.calls.length,outcome==="late"?2:3);
+  } finally{gate.resolve();await f.close();}
+});

@@ -271,3 +271,69 @@ test("private payload cleanup follows cancel/failure/restart while retaining com
     if(saved.placeDetailReuseProof)assert.doesNotMatch(JSON.stringify(saved.placeDetailReuseProof),/itemDetails|productDetails|weekly/);
   }
 });
+
+for(const encoding of ["identity","gzip","br","deflate","gzip-corrupt","gzip-excess","unsupported","429"]){
+  test("Pocheon 20-day empty first input over actual HTTP: "+encoding,async t=>{
+    const f=await fixture(t);
+    const opts={...scope,checkIn:"2026-12-23",checkOut:"2027-01-11",bookingRangeDays:20,detailRankRanges:"1-10"};
+    const input={scope:opts,entries:[]};
+    const data=submission(input);
+    data.keyword="포천글램핑";
+    Object.assign(data.env,{CHECK_IN:opts.checkIn,CHECK_OUT:opts.checkOut,BOOKING_RANGE_DAYS:"20",DETAIL_RANK_RANGES:"1-10",BOOKING_RANGE_PLACE_LIMIT:"10"});
+    data.payload.scheduleOccurrenceId="rotation_2026-12-23_1";
+    data.payload.clientRequestId=data.payload.scheduleOccurrenceId;
+    await f.broker.submit(data);
+    const job=await f.claim();
+    const zlib=require("node:zlib");
+    let reads=0, spawned=0, stored,events=[];
+    const server=require("node:http").createServer(async(req,res)=>{
+      const body=[];for await(const chunk of req)body.push(chunk);
+      const r=await f.request(req.url.slice("/api/collector-worker".length),Buffer.concat(body),{headers:req.headers});
+      if(!req.url.endsWith("/place-detail-reuse")||r.status!==200){res.writeHead(r.status,r.headers);res.end(r.bytes);return;}
+      reads++;
+      if(encoding==="429"){res.writeHead(429);res.end("sensitive fixture");return;}
+      let raw=r.bytes;
+      if(encoding==="gzip-corrupt")raw=Buffer.from(raw.toString().replace("2027","2028"));
+      if(encoding==="gzip-excess")raw=Buffer.concat([raw,Buffer.alloc(500)]);
+      const format=encoding.split("-")[0];
+      const wire=({gzip:zlib.gzipSync,br:zlib.brotliCompressSync,deflate:zlib.deflateSync}[format]||Buffer.from)(raw);
+      res.writeHead(200,{...r.headers,"Content-Length":wire.length,...(format==="identity"?{}:{"Content-Encoding":format})});
+      res.end(wire);
+    });
+    await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+    t.after(()=>server.close());
+    const result=await runJob(job,workerOptions({}, {enabled:true,serverUrl:"http://127.0.0.1:"+server.address().port,allowLocalHttp:true,
+      token:TOKEN,workerId:WORKER,workerKey:"manual",cwd:ROOT,workDir:path.join(f.dir,"worker"),
+      logger:event=>events.push(event),spawnImpl:(_cmd,_args,o)=>{
+        spawned++;stored=sync.readFileSync(o.env.COLLECTOR_PLACE_DETAIL_REUSE_FILE);throw Error("stop before provider");
+      }}));
+    const valid=["identity","gzip","br","deflate"].includes(encoding);
+    assert.equal(reads,1);assert.equal(spawned,valid?1:0);
+    if(valid)assert.equal(sha(stored),job.context.placeDetailReuse.sha256);
+    else assert.equal(result.code,"COLLECTOR_PLACE_DETAIL_INPUT_FAILED");
+    const diag=events.find(e=>e.event==="collector_detail_input");
+    assert.equal(diag.phase,valid?"verified":encoding==="429"?"response":encoding==="unsupported"?"encoding":encoding==="gzip-corrupt"?"digest":"stream");
+    if(valid && encoding!=="identity"){assert.notEqual(diag.wire,diag.expected);assert.equal(diag.decoded,diag.expected);}
+    assert.doesNotMatch(JSON.stringify(events),/fixture|leaseToken|Bearer|2026-12-23/);
+  });
+}
+
+test("only a single released input failure before the first heartbeat is retryable",async t=>{
+  for(const acknowledged of [false,true]){
+    const f=await fixture(t), data=submission(), id="rotation_2026-11-29_1";
+    data.payload.scheduleOccurrenceId=id;
+    await f.broker.submit(data);
+    const job=await f.claim(), credential={workerId:WORKER,leaseToken:job.leaseToken};
+    const slot={id,keyword:data.keyword,workerKey:"manual",acceptedAt:"2026-11-29T00:00:00.000Z",finishedAt:"2026-11-29T00:03:00.000Z"};
+    if(acknowledged)assert.equal((await f.request(`/jobs/${job.id}/heartbeat`,credential)).status,200);
+    assert.equal((await f.request(`/jobs/${job.id}/fail`,{...credential,code:"COLLECTOR_PLACE_DETAIL_INPUT_FAILED"})).status,200);
+    const restarted=createCollectorBroker({dataDir:f.dataDir,token:TOKEN,workerId:WORKER,workerKey:"manual"});
+    await restarted.initialize();
+    assert.equal(await restarted.verifiedInputFailure(slot,scope),false);
+    await restarted.resetHalt();
+    assert.equal(await restarted.verifiedInputFailure(slot,scope),!acknowledged);
+    assert.equal(await restarted.verifiedInputFailure(slot,{...scope,adults:3}),false);
+    await restarted.submit(data);
+    assert.equal(await restarted.verifiedInputFailure(slot,scope),false);
+  }
+});

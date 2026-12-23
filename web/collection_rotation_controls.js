@@ -39,6 +39,9 @@
     ROTATION_WORKER_RETIRED: "인사이트 서버로 전환된 수집기는 새 예약에 사용할 수 없습니다.",
     ROTATION_CONFIG_CHANGED: "다른 작업에서 예약 조건이 변경되었습니다. 상태를 새로고침하고 다시 확인하세요.",
     ROTATION_LIMITS_INPUT_INVALID: "저장된 수집기와 하루 배정 수를 다시 확인하세요.",
+    ROTATION_INPUT_RETRY_UNAVAILABLE: "이미 접수했거나 재실행할 수 없는 회차입니다.",
+    ROTATION_INPUT_UNVERIFIED: "수집 시작 전 입력 실패를 입증하지 못해 중단했습니다.",
+    ROTATION_RETRY_DB_REQUIRED: "입력 실패 회차의 정상 수집과 DB 반영 완료를 먼저 확인하세요.",
     ROTATION_LIMITS_PROTECTED: "현재 예약이 정지되었거나 보호·검토 중입니다. 횟수 전환으로 자동 재개하지 않습니다.",
     ROTATION_LIMITS_ORIGIN_REJECTED: "현재 데이터랩 관리자 화면에서 전환해 주세요.",
     ROTATION_SCHEDULE_CONFLICT: "기존 예약 또는 진행 중인 작업과 겹칩니다. 해당 예약과 실행 상태를 확인하세요.",
@@ -231,7 +234,7 @@
     inputs.firstDate.min = "2000-01-01"; inputs.firstDate.max = "2099-12-31"; inputs.keywordIntervalMinutes.min = "1"; inputs.keywordIntervalMinutes.max = "1440"; inputs.keywordIntervalMinutes.step = "1"; inputs.bookingDays.min = "1"; inputs.bookingDays.max = "31"; inputs.bookingDays.step = "1"; inputs.bookingDays.placeholder = "예: 14"; form.append(grid);
     form.append(node("p", "rotation-hint", "목록 끝에서 첫 키워드로 계속 순환합니다. 앞 작업이 끝나고 설정 간격이 지난 뒤 다음 작업을 시작합니다."));
     const actions = node("div", "rotation-actions");
-    for (const [name, label] of [["preview", "배정표 미리보기"], ["save", "조건 저장"], ["start", "순환예약 시작"], ["pause", "일시정지"]]) { const button = node("button", `rotation-button ${name === "start" ? "rotation-primary" : "rotation-secondary"}`, label); button.type = "button"; buttons[name] = button; actions.append(button); }
+    for (const [name, label] of [["preview", "배정표 미리보기"], ["save", "조건 저장"], ["start", "순환예약 시작"], ["pause", "일시정지"], ["retryInput", "입력 실패 회차 1회 실행"]]) { const button = node("button", `rotation-button ${name === "start" ? "rotation-primary" : "rotation-secondary"}`, label); button.type = "button"; buttons[name] = button; actions.append(button); }
     form.append(actions);
     buttons.regularSix = node("button", "rotation-button rotation-secondary", "정규 6회로 전환"); buttons.regularSix.id = "rotation_regularSix"; buttons.regularSix.type = "button"; form.append(buttons.regularSix);
     form.append(node("p", "rotation-hint", "정규 6회 전환은 하루 배정 수만 웹 3회·BG 3회로 바꿉니다. 이미 확정된 배정은 보존하고 다음 미배정 날짜부터 적용합니다. 간격·조회조건·순환 위치·보호는 유지합니다."));
@@ -304,6 +307,9 @@
       buttons.policy.disabled = !allowed || busy || locked; buttons.preview.disabled = !allowed || busy || !loaded || readError; buttons.save.disabled = !allowed || busy || !loaded || readError || locked;
       buttons.start.disabled = !allowed || busy || !loaded || readError || dirty || !saved?.revision || !saved?.config?.keywords?.length || Boolean(saved.enabled || saved.active);
       buttons.pause.disabled = !allowed || busy || !saved?.enabled; buttons.refresh.disabled = !allowed || busy;
+      buttons.retryInput.hidden = !saved?.inputRetry;
+      buttons.retryInput.disabled = buttons.retryInput.hidden || buttons.start.disabled;
+      if (saved?.inputRetry) buttons.retryInput.textContent = saved.inputRetry.keyword + " · BG 입력 실패 회차만 1회 실행";
       buttons.regularSix.hidden = Boolean(saved?.config?.workers?.length === 2 && saved.config.workers.every(worker => worker.dailyLimit === 3));
       buttons.regularSix.disabled = !allowed || busy || !loaded || readError || dirty || !regularSixReady(saved || {});
       view.draft.textContent = locked ? "실행 중인 조건입니다. 일시정지하고 진행 작업이 끝나면 변경할 수 있습니다." : dirty ? "편집안 · 변경한 조건은 아직 저장되지 않았습니다. 저장 후 시작하세요." : saved?.config?.keywords?.length ? `저장본${saved.revision ? ` · 개정 ${saved.revision}` : ""} · 조건 저장만으로 수집을 시작하지 않습니다.` : "조건 저장 전 · 미리보기와 저장은 수집을 시작하지 않습니다.";
@@ -395,6 +401,15 @@
     buttons.save.addEventListener("click", () => action(async () => {
       const config = configFromDraft(readValues()), payload = inputs.startKeyword.value ? { config, startKeyword: inputs.startKeyword.value } : config; const result = await api("", "PUT", payload); if (destroyed || !admin()) return;
       saved = result?.config ? result : { ...saved, config, enabled: false }; dirty = false; preview = null; editRevision++; await refresh(); notice("조건을 저장했습니다. 수집을 시작하려면 순환예약 시작을 누르세요.", "success");
+    }));
+    buttons.retryInput.addEventListener("click", () => action(async () => {
+      if (!saved?.inputRetry || dirty || saved.enabled || saved.active || readError) throw new Error("저장 상태를 다시 확인하세요.");
+      const { slotId, failedAt } = saved.inputRetry;
+      const result = await api("/retry-input", "POST", {slotId,failedAt,confirm:"retry-input-once"});
+      if (result?.accepted !== true || result.slotId !== slotId) throw new Error("접수 여부를 확인하세요.");
+      await refresh();
+      notice("해당 배정만 1회 접수했습니다. 수집과 DB 반영을 확인한 뒤 순환예약을 시작하세요.", "success");
+      window.dispatchEvent(new CustomEvent("collector:rotation-changed"));
     }));
     buttons.start.addEventListener("click", () => action(async () => {
       if (dirty) throw new Error("변경한 조건을 먼저 저장하세요.");

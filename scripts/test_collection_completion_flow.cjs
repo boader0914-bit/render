@@ -82,7 +82,10 @@ async function fixture(t, options = {}) {
     crawlLanes: lanes, crawlLane: () => contextStore.getStore() || lanes.manual,
     withCrawlLane: (key, operation) => contextStore.run(lanes[key], operation), collectionPostprocessQueue: queue,
     runAnalyticalWork: (operation, options) => { calls.analytical.push(plain(options)); return analyticalWork.run(operation, options); },
-    collectionRotationScheduler: { isEnabled: () => true }, pausedScheduleOccurrences: new Set(), collectorBrokerReady: Promise.resolve(),
+    collectionRotationScheduler: { isEnabled: () => true, permitsSlot: () => true },
+    placeDetailScope: require("./lib/collection_place_detail_reuse.cjs").placeDetailScope,
+    assertConsumedPlaceDetails: require("./lib/collection_place_detail_sources.cjs").assertConsumedPlaceDetails,
+    keywordMonthlyRefreshIntegration: { signalCompletedRun: async id => { assert.equal(id,runId); } }, pausedScheduleOccurrences: new Set(), collectorBrokerReady: Promise.resolve(),
     crawlExecutionPlan: plan, normalizeCollectionSource: value => value || "admin_search", sourceRoleForCollectionSource: () => "admin",
     collectionSourceLabel: () => "관리자", normalizeSearchMode: value => value || "keyword", scheduledCrawlerPacingEnv: () => ({}),
     assertCollectorReady: async key => { calls.ready.push(key); }, historicalBookingContext: async () => ({ historicalBookingBusinesses: [] }),
@@ -100,7 +103,7 @@ async function fixture(t, options = {}) {
       setImmediate(() => { child.stdout.emit("data", Buffer.from(JSON.stringify(output))); child.emit("close", 0); }); return child; },
     crawlCancelledError: () => Object.assign(Error("cancelled"), { cancelled: true }) });
   for (const name of ["resolveCrawlJob", "enqueueCollectionPostprocess", "processCollectionPostprocessOwned", "processCollectionPostprocess", "releaseCommittedCollectionPostprocess", "withCollectionPostprocess",
-    "runCrawlerInternal", "startCrawlJob"]) vm.runInContext(extract(name), c);
+    "collectionContextForCrawl", "runCrawlerInternal", "startCrawlJob"]) vm.runInContext(extract(name), c);
   async function run(overrides = {}) {
     const workerKey = overrides.workerKey || options.workerKey || "manual";
     const payload = { ...plan({}), workerKey, sourceRole: "admin", collectionSource: "admin_search", trigger: "scheduled", scheduledCollection: true,

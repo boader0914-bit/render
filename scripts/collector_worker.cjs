@@ -244,6 +244,7 @@ async function receivePlaceDetailInput(job, options, configDirectory) {
   const controller = new AbortController(), abort = () => controller.abort();
   const timeout = setTimeout(abort, Math.min(options.requestTimeoutMs, Math.max(1, Math.floor(job.leaseMs / 2))));
   options.signal?.addEventListener("abort", abort, { once: true });
+  const diagnostic = { event: "collector_detail_input", jobId: job.id, phase: "request", expected: descriptor.bytes };
   try {
     if (options.signal?.aborted) abort();
     const response = await options.fetchImpl(`${options.serverUrl}${options.apiBasePath || "/api/collector-worker"}/jobs/${job.id}/place-detail-reuse`, {
@@ -251,9 +252,23 @@ async function receivePlaceDetailInput(job, options, configDirectory) {
       headers: { Authorization: `Bearer ${options.token}`, Accept: "application/json", "Content-Type": "application/json" },
       body: JSON.stringify({ workerId: options.workerId, leaseToken: job.leaseToken }),
     });
+    diagnostic.status = response.status;
+    diagnostic.phase = "response";
     if (response.status !== 200 || !response.body) throw new Error();
     const declared = response.headers?.get?.("content-length");
-    if (declared !== null && declared !== undefined && (!/^\d+$/.test(declared) || Number(declared) !== descriptor.bytes)) throw new Error();
+    const coding = (response.headers?.get?.("content-encoding") ?? "identity").trim().toLowerCase();
+    diagnostic.phase = "encoding";
+    if (!["identity", "gzip", "br", "deflate"].includes(coding)) throw new Error();
+    diagnostic.encoding = coding;
+    diagnostic.phase = "wire_length";
+    // fetch decodes Content-Encoding, whereas Content-Length counts encoded bytes.
+    // Always bound and verify the decoded input, including chunked responses.
+    if (declared != null) {
+      diagnostic.wire = Number(declared);
+      if (!/^\d+$/.test(declared) || !Number.isSafeInteger(diagnostic.wire) || diagnostic.wire < 1
+        || (coding === "identity" && diagnostic.wire !== descriptor.bytes)) throw new Error();
+    }
+    diagnostic.phase = "stream";
     const chunks = [];
     let length = 0;
     for await (const chunk of response.body) {
@@ -263,15 +278,23 @@ async function receivePlaceDetailInput(job, options, configDirectory) {
       chunks.push(bytes);
     }
     const bytes = Buffer.concat(chunks, length);
-    if (length !== descriptor.bytes || crypto.createHash("sha256").update(bytes).digest("hex") !== descriptor.sha256) throw new Error();
+    diagnostic.decoded = length;
+    diagnostic.phase = "decoded_length";
+    if (length !== descriptor.bytes) throw new Error();
+    diagnostic.phase = "digest";
+    if (crypto.createHash("sha256").update(bytes).digest("hex") !== descriptor.sha256) throw new Error();
+    diagnostic.phase = "scope";
     const { validatePlaceDetailInput } = require("./lib/collection_place_detail_reuse.cjs");
     const scope = workerPlaceDetailScope(job);
     if (!scope || !validatePlaceDetailInput(JSON.parse(bytes.toString("utf8")), scope)) throw new Error();
+    diagnostic.phase = "write";
     const file = path.join(configDirectory, "place-detail-reuse-input-v1.json");
     await fsp.writeFile(file, bytes, { flag: "wx", mode: 0o600 });
+    diagnostic.phase = "verified";
     return file;
   } catch { throw failure("COLLECTOR_PLACE_DETAIL_INPUT_FAILED"); }
   finally {
+    emitServiceEvent(options, diagnostic);
     clearTimeout(timeout);
     options.signal?.removeEventListener("abort", abort);
   }

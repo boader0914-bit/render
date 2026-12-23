@@ -641,6 +641,23 @@ function createCollectorBroker(options = {}) {
       return { halted: true, errorCode: state.halted.code };
     });
   }
+  // Only an acknowledged terminal failure before the first heartbeat is eligible.
+  // A worker cannot spawn until its initial heartbeat has been accepted.
+  async function verifiedInputFailure(slot, scope) {
+    await ensureReady();
+    return locked(async () => {
+      if (state.halted || reviewHoldActive() || state.jobs.some(j => ownsLease(j) || !TERMINAL.has(j.status))) return false;
+      const matched = state.jobs.filter(j => j.scheduleOccurrenceId === slot.id);
+      if (matched.length !== 1) return false;
+      const j = matched[0], proof = j.placeDetailReuseProof;
+      return workerKey === "manual" && j.workerKey === slot.workerKey && j.trigger === "scheduled"
+        && j.keyword === slot.keyword && j.status === "failed" && j.errorCode === "COLLECTOR_PLACE_DETAIL_INPUT_FAILED"
+        && j.placeDetailReuseVersion === 1 && Boolean(j.claimRequestId && j.claimWorkerId && j.leaseReleasedAt)
+        && j.finishedAt === j.leaseReleasedAt && j.createdAt >= slot.acceptedAt && j.finishedAt <= slot.finishedAt
+        && !j.providerBlockedAt && !j.claimAcknowledgedAt && !j.stage && !j.progress && !j.runId && !j.recovery
+        && proof?.entries?.length === 0 && require("./lib/collection_place_detail_reuse.cjs").samePlaceDetailScope(proof.scope, scope);
+    });
+  }
   async function resetHalt() {
     await ensureReady();
     return locked(async () => {
@@ -1211,7 +1228,7 @@ function createCollectorBroker(options = {}) {
       return {runId,outputDir,manifest:published,collectionQuality:quality,recovery:clone(job.recovery)};
     });
   }
-  return { initialize, submit, getJob, cancel, cancelQueued, status, halt, resetHalt, reviewHold, recover, handleHttp };
+  return { initialize, submit, getJob, cancel, cancelQueued, status, halt, verifiedInputFailure, resetHalt, reviewHold, recover, handleHttp };
 }
 
 module.exports = { createCollectorBroker, LEASE_MS, MAX_FILE_BYTES, MAX_RUN_BYTES };
