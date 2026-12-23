@@ -337,3 +337,78 @@ test("only a single released input failure before the first heartbeat is retryab
     assert.equal(await restarted.verifiedInputFailure(slot,scope),false);
   }
 });
+
+for (const blockedAtProvider of [true,false]) test("BG first input: paused operator retry through real dedup and broker after legacy denial, restricted="+blockedAtProvider,async t=>{
+  let s;t.after(()=>s?.close());
+  const f=await fixture(t);
+  let at=Date.parse("2026-12-23T01:00:12.136Z"), launched=0, approved=false, legacy=false;
+  const now=()=>new Date(at), boot=()=>require("./collection_reuse.cjs").createCollectionReuse({dataDir:f.dataDir,outputsDir:path.join(f.dataDir,"outputs"),now});
+  f.advance(at-Date.parse("2026-11-29T00:02:00Z"));
+  let reuse=boot();
+  const {createCollectionRotationScheduler,defaultConfig}=require("./collection_rotation_scheduler.cjs");
+  const {DatabaseSync}=require("node:sqlite");
+  const inputError="COLLECTOR_PLACE_DETAIL_INPUT_FAILED";
+  const scheduler=()=>createCollectionRotationScheduler({dataDir:f.dataDir,now,getFreeBytes:async()=>1e9,
+    getWorkerState:async key=>key==="manual"?{ready:true,...await f.broker.status()}:{ready:true},
+    verifyInputFailure:(slot,s)=>f.broker.verifiedInputFailure(slot,s),
+    inputRetryDbComplete:async slot=>approved&&slot.runId==="fresh_manual_verified",
+    executeSlot:async(payload,_slot,proof)=>{
+      const request={...payload,rotationCollection:true,searchIntent:"typed_lodging",searchRegion:"포천",searchScope:"lodging_type:글램핑"};
+      return reuse.run(request,async()=>{
+        const input={scope:placeDetailScope(request),entries:[]};
+        const item=submission(input);
+        item.payload=request;
+        item.keyword=request.keyword;
+        Object.assign(item.env,{CHECK_IN:request.checkIn,CHECK_OUT:request.checkOut,BOOKING_RANGE_DAYS:"20",DETAIL_RANK_RANGES:"1-10",BOOKING_RANGE_PLACE_LIMIT:"10"});
+        const submitted=await f.broker.submit(item);
+        const job=await f.claim();assert.equal(job.id,submitted.id);
+        const creds={workerId:WORKER,leaseToken:job.leaseToken};
+        if(!proof){
+          await f.request(`/jobs/${job.id}/fail`,{...creds,code:inputError});
+          throw Object.assign(Error(inputError),{code:inputError});
+        }
+        const response=await f.request(`/jobs/${job.id}/place-detail-reuse`,creds);
+        assert.equal(response.status,200);assert.equal(sha(response.bytes),job.context.placeDetailReuse.sha256);
+        assert.equal((await f.request(`/jobs/${job.id}/heartbeat`,creds)).status,200);
+        launched++;
+        if(blockedAtProvider)throw Object.assign(Error("HTTP 429"),{statusCode:429});
+        return {runId:"fresh_manual_verified",collectionQuality:{status:"complete"}};
+      },legacy?undefined:proof);
+    }
+  });
+  s=scheduler();
+  const config=defaultConfig(now());
+  await s.updateConfig({...config,firstDate:"2026-12-23",time:"10:00",keywordIntervalMinutes:120,
+    workers:[{workerKey:"manual",dailyLimit:3},{workerKey:"web",dailyLimit:2}],
+    keywords:["포천글램핑","경남글램핑","서울근교글램핑","경주글램핑","대전글램핑"],
+    collection:{...config.collection,bookingDays:20,detailRankRanges:"1-10"}},{startKeyword:"포천글램핑"});
+  at=Date.parse("2026-12-23T00:00:00Z");await s.setEnabled(true);
+  at=Date.parse("2026-12-23T01:00:12.136Z");await s.tick();
+  assert.equal(s.status().reason,inputError);
+  const slotId="rotation_2026-12-23_1";
+  const run=async()=>{
+    const request={slotId,failedAt:s.status().inputRetry.failedAt,confirm:"retry-input-once"};
+    await s.retryInput(request);
+    for(let n=0;n<100&&s.status().active;n++)await new Promise(done=>setTimeout(done,10));
+    assert.equal(s.status().active,false);assert.equal(s.isEnabled(),false);
+    await assert.rejects(s.retryInput(request));assert.equal(s.status().todayItems.filter(r=>r.status==="paused").length,4);
+  };
+  await f.broker.resetHalt();
+  at+=3600000;f.advance(3600000);legacy=true;await run();
+  assert.equal(s.status().reason,"COLLECTION_REVIEW_REQUIRED");assert.equal(launched,0);
+  s.close();s=scheduler();reuse=boot();at+=600000;f.advance(600000);legacy=false;await run();
+  assert.equal(launched,1);assert.equal(s.status().inputRetry,null);
+  const db=new DatabaseSync(s.storePath,{readOnly:true});
+  try{
+    for(const [table,key,code] of [["rotation_input_retries","previous_row_json",inputError],["rotation_input_review_stops","review_row_json","COLLECTION_REVIEW_REQUIRED"]]){
+      assert.equal(JSON.parse(db.prepare("SELECT * FROM "+table).get()[key]).error_code,code);
+    }
+  }finally{db.close();}
+  const rows=JSON.parse(await fs.readFile(path.join(f.dataDir,"history/collection-reuse.json"),"utf8")).entries;
+  assert.equal(rows.length,2);assert.equal(rows[0].errorCode,inputError);assert.equal(rows[1].previousInputRowId,rows[0].id);
+  if(blockedAtProvider){assert.equal(s.status().todayItems[0].status,"blocked");return;}
+  await assert.rejects(s.setEnabled(true),{code:"ROTATION_RETRY_DB_REQUIRED"});
+  approved=true;const state=await s.setEnabled(true);
+  assert.equal(state.todayItems.filter(r=>r.status==="queued").length,4);
+  assert.equal(state.todayItems[0].runId,"fresh_manual_verified");
+});

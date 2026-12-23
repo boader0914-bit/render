@@ -1066,7 +1066,7 @@ const collectionRotationScheduler = createCollectionRotationScheduler({
     if (["complete", "reused"].includes(result.status) && result.runId) await collectionPostprocessQueue.release(result.runId);
   },
   verifyPersistedResult: createRotationResultVerifier({ dataDir: DATA_DIR, outputsDir: OUTPUTS_DIR }),
-  executeSlot: payload => runCrawler({...payload, sourceRole:USER_ROLES.admin, collectionSource:"admin_search", rotationCollection:true}),
+  executeSlot: (payload, _slot, verifiedFailure) => runCrawler({...payload, sourceRole:USER_ROLES.admin, collectionSource:"admin_search", rotationCollection:true}, verifiedFailure),
   getWorkerState: async workerKey => {
     try {
       await assertCollectorReady(workerKey,true);
@@ -19110,7 +19110,7 @@ async function runCrawlerLegacySingleFlight(payload) {
   }
 }
 
-async function runCrawler(payload) {
+async function runCrawler(payload, verifiedFailure) {
   const workerKey = selectedWorkerKey(payload.workerKey || "manual");
   collectorRetirement.assertAdmission(workerKey);
   if (workerKey === "scheduled" && COLLECTOR_EXECUTION_MODE !== "worker") {
@@ -19127,7 +19127,7 @@ async function runCrawler(payload) {
     await assertCollectorReady(workerKey);
     const plan=crawlExecutionPlan(request);
     if(!plan.keyword) throw Object.assign(new Error("키워드를 입력하세요."),{statusCode:400,code:"COLLECTION_KEYWORD_REQUIRED"});
-    return collectionReuse.run({...request,...plan,adults:Number(request.adults||2)}, () => runCrawlerInLane(request));
+    return collectionReuse.run({...request,...plan,adults:Number(request.adults||2)}, () => runCrawlerInLane(request), verifiedFailure);
   });
 }
 

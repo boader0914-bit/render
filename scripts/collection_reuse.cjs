@@ -113,26 +113,40 @@ function createCollectionReuse({dataDir, outputsDir, now = () => new Date(), ins
     }
     return results.sort((a,b)=>b.observedAt.localeCompare(a.observedAt));
   }
-  async function run(payload, execute) {
+  async function run(payload, execute, verifiedFailure) {
     const wanted=scope(payload), day=dayKey(now()), workerKey=payload.workerKey||'manual';
     const bypass=payload.allowRepeat===true && String(payload.repeatReason||'').trim().length>=4;
     const choice=await lock(async()=>{
       await initialize();
       const same=rows.filter(row=>row.workerKey===workerKey && row.scope?.keyword===wanted.keyword && (row.day===day || active.has(row.id)));
+      // A private server argument, never a client-supplied repeat flag. Keep
+      // all other holds intact and refuse to share an already running job.
+      const prior=same[0];
+      if(verifiedFailure && (bypass || same.length!==1 || active.has(prior.id) || workerKey!=='manual'
+        || payload.rotationCollection!==true || payload.scheduledCollection!==true || payload.trigger!=='scheduled'
+        || verifiedFailure.id!=='rotation_'+day+'_1' || payload.scheduleOccurrenceId!==verifiedFailure.id
+        || prior.trigger!=='scheduled' || prior.status!=='failed' || prior.errorCode!=='COLLECTOR_PLACE_DETAIL_INPUT_FAILED'
+        || prior.runId || prior.repeatReason || !(Date.parse(verifiedFailure.acceptedAt)<=Date.parse(prior.createdAt)
+          && Date.parse(prior.createdAt)<=Date.parse(prior.finishedAt) && Date.parse(prior.finishedAt)<=Date.parse(verifiedFailure.finishedAt))
+        || !require('node:util').isDeepStrictEqual(prior.scope,wanted))) {
+        throw problem('COLLECTION_REVIEW_REQUIRED','이전 입력 실패 기록과 수집 조건을 확인할 수 없습니다.');
+      }
       const running=same.find(row=>active.has(row.id) && covers(row.scope,wanted));
       if(running) { await onJoin(running, payload); return {promise:active.get(running.id), shared:true}; }
       if(same.some(row=>active.has(row.id))) throw problem('COLLECTION_SCOPE_BUSY','이 수집기에서 같은 키워드의 수집이 진행 중입니다. 완료 후 범위를 확인해 주세요.');
       const available=await resultsToday(day,workerKey);
+      if(verifiedFailure && available.some(r=>r.scope.keyword===wanted.keyword))
+        throw problem('COLLECTION_REVIEW_REQUIRED','해당 키워드의 저장 결과가 있어 새 실행을 보류합니다.');
       const reusable=available.find(row=>row.valid && row.quality.status==='complete' && covers(row.scope,wanted));
       if(reusable && !bypass) return {reusable};
-      if(!bypass && (same.some(row=>['failed','partial','blocked','interrupted','running'].includes(row.status))
+      if(!bypass && (same.some(row=>(!verifiedFailure || row!==prior) && ['failed','partial','blocked','interrupted','running'].includes(row.status))
         || available.some(row=>row.scope.keyword===wanted.keyword && (!row.valid || row.quality.status!=='complete')))) {
         throw problem('COLLECTION_REVIEW_REQUIRED','오늘 이 수집기에서 같은 키워드의 미완료 기록이 있습니다. 원인을 확인한 뒤 별도 재수집 사유를 입력해 주세요.');
       }
       if(!bypass && (available.some(row=>row.scope.keyword===wanted.keyword) || same.some(row=>row.status==='complete'))) {
         throw problem('COLLECTION_SCOPE_REVIEW','오늘 이 수집기에서 수집한 자료와 요청 범위가 다르거나 저장 파일 확인이 필요합니다. 필요한 범위를 확인하고 재수집 사유를 입력해 주세요.');
       }
-      const row={id:crypto.randomUUID(),day,scope:wanted,status:'running',workerKey,trigger:payload.trigger||'manual',createdAt:new Date(now()).toISOString(),repeatReason:bypass?String(payload.repeatReason).trim():''};
+      const row={id:crypto.randomUUID(),day,scope:wanted,status:'running',workerKey,trigger:payload.trigger||'manual',createdAt:new Date(now()).toISOString(),repeatReason:verifiedFailure?'verified_pre_spawn_input_failure':bypass?String(payload.repeatReason).trim():'',...(verifiedFailure?{previousInputRowId:prior.id}:{})};
       rows.push(row); await persist();
       let resolve,reject;
       const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});

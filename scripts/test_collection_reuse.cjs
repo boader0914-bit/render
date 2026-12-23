@@ -236,3 +236,26 @@ test('legacy recovery lookup preserves its missing mode and original key order w
   assert.deepEqual(found,storedScope);assert.equal(Object.hasOwn(found,'dayUseMode'),false);
   assert.equal(await fs.readFile(file,'utf8'),stored);
 });
+
+test("pre-spawn proof cannot override provider holds, unknown outcomes, mismatches, existing outputs or a second job",async t=>{
+  const f=await fixture(t), day="2026-09-23", id="rotation_"+day+"_1";
+  const task={...payload,trigger:"scheduled",scheduledCollection:true,rotationCollection:true,scheduleOccurrenceId:id};
+  const proof={id,acceptedAt:at,finishedAt:at}, prior={id:"prior",day,status:"failed",trigger:"scheduled",workerKey:"manual",
+    scope:scope(task),errorCode:"COLLECTOR_PLACE_DETAIL_INPUT_FAILED",createdAt:at,finishedAt:at};
+  const file=path.join(f.options.dataDir,"history","collection-reuse.json");
+  await fs.mkdir(path.dirname(file));
+  let calls=0;
+  async function reject(entries,request=task,verified=proof){
+    await fs.writeFile(file,JSON.stringify({version:1,entries}));
+    await assert.rejects(f.create().run(request,async()=>{calls++;},verified),{code:"COLLECTION_REVIEW_REQUIRED"});
+    assert.equal(calls,0);
+  }
+  for(const delta of [{status:"blocked"},{errorCode:"COLLECTOR_PROVIDER_BLOCKED"},{runId:"already"},{status:"partial"},{status:"interrupted"},{status:"running"},{trigger:"manual"},{scope:{...prior.scope,adults:3}}]){
+    await reject([{...prior,...delta}]);
+  }
+  await reject([prior,prior]);
+  await reject([prior],{...task,verifiedFailure:proof},null);
+  await reject([prior],task,{...proof,acceptedAt:"2026-09-23T02:00:00Z"});
+  await reject([prior],{...task,scheduleOccurrenceId:"rotation_2026-09-23_2"});
+  await f.artifact();await reject([prior]);
+});
